@@ -282,6 +282,13 @@ class MultiShortEMA(Strategy):
         atr = self._atrs[iid].value
         downtrend = fast_val < slow_val
 
+        # Per-bar debug: EMA/ATR/regime snapshot on every closed bar.
+        self.log.info(
+            f"BAR {iid} close={float(bar.close):.2f} fast={fast_val:.2f} "
+            f"slow={slow_val:.2f} atr={atr:.2f} "
+            f"regime={'DOWN' if downtrend else 'UP'}"
+        )
+
         # Regime EXIT: golden cross closes all shorts for this instrument.
         golden = fast_prev <= slow_prev and fast_val > slow_val
         if golden and self.config.exit_on_regime_flip:
