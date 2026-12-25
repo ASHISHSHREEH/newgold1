@@ -1,6 +1,8 @@
 # ── Secrets (NEVER commit) ───────────────────────────────────────────────
 .env
-.env.*
+.env*
+*.env
+env.txt
 *.key
 *.pem
 
