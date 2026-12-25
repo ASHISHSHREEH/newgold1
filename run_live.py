@@ -93,9 +93,14 @@ _STRATEGY_PARAMS = dict(
     warmup_bars=200,
     max_per_instrument=2,
     max_total=10,
-    enter_on_trend=True,   # enter immediately at startup if already trending
+    enter_on_trend=False,  # wait for a new cross; True buys every uptrend on each restart
     sl_atr_mult=1.5,       # stop-loss at 1.5× ATR below entry
     tp_atr_mult=3.0,       # take-profit at 3× ATR above entry
+    # On shutdown, re-send refused closes once a second for up to 8 s. This must
+    # stay below the node's timeout_post_stop (10 s), after which MT5 disconnects.
+    manage_stop=True,
+    market_exit_interval_ms=1000,
+    market_exit_max_attempts=8,
 )
 
 # ── Node ──────────────────────────────────────────────────────────────────────

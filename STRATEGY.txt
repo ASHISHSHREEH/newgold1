@@ -146,7 +146,7 @@ the limit, to prevent a burst of fills after multiple quick crosses.
 7. ENTER ON TREND (LIVE ONLY)
 --------------------------------------------------------------------------------
 
-On live trading, enter_on_trend = True.
+On live trading, enter_on_trend = False (True bought every uptrend on each restart).
 
 When the strategy starts up after the warmup period, if the fast EMA is
 already above the slow EMA (price is already trending up), it pretends a

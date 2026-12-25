@@ -15,7 +15,7 @@ import json
 import sqlite3
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from nautilus_trader.common.actor import Actor
@@ -71,6 +71,7 @@ class MonitorActor(Actor):
             pass
         self._init_db()
         self._session_id = self._new_session()
+        self._backfill_closed_trades()
 
         # Subscribe to all position events published by any strategy
         self._msgbus.subscribe(
@@ -97,10 +98,8 @@ class MonitorActor(Actor):
         self._log.info(f"MonitorActor started  session_id={self._session_id}")
 
     def on_stop(self) -> None:
-        self._msgbus.unsubscribe(
-            topic="events.position.*",
-            handler=self._handle_position_event,
-        )
+        # Nautilus stops actors before strategies, so the strategy's shutdown closes
+        # fill after this point. Position events stay subscribed until on_dispose.
         for iid in self._iids:
             try:
                 self.unsubscribe_quote_ticks(iid)
@@ -115,6 +114,12 @@ class MonitorActor(Actor):
         except Exception:
             pass
         self._log.info("MonitorActor stopped")
+
+    def on_dispose(self) -> None:
+        self._msgbus.unsubscribe(
+            topic="events.position.*",
+            handler=self._handle_position_event,
+        )
 
     # ── Position event dispatcher (msgbus handler) ─────────────────────────────
 
@@ -188,11 +193,8 @@ class MonitorActor(Actor):
         row = self._db_query(
             "SELECT sl, entry_price, direction, lot_size FROM trades WHERE ticket=?", (pid,)
         )
-        if row and row[0]["sl"] is not None and event.avg_px_open > 0:
-            risk = abs(event.avg_px_open - row[0]["sl"])
-            if risk > 0 and exit_price is not None:
-                d_sign = 1.0 if (row[0].get("direction") or "BUY").upper() == "BUY" else -1.0
-                rr = round(d_sign * (float(exit_price) - float(event.avg_px_open)) / risk, 2)
+        if row:
+            rr = _calc_rr(row[0]["direction"], event.avg_px_open, exit_price, row[0]["sl"])
 
         self._db_exec(
             "UPDATE trades SET close_time=?, exit_price=?, profit=?, exit_reason=?, rr_ratio=?, "
@@ -211,6 +213,59 @@ class MonitorActor(Actor):
             f"MONITOR closed  {pid}  reason={reason}  profit={profit}  rr={rr}"
         )
         self._write_live_state()
+
+    # ── Backfill closes this process never saw ─────────────────────────────────
+
+    def _backfill_closed_trades(self) -> None:
+        """Complete trades that closed while the bot was down, from MT5 deal history.
+
+        Tickets MT5 has no history for (e.g. from an earlier demo account) are left
+        as they are.
+        """
+        rows = self._db_query(
+            "SELECT ticket, direction, open_time, entry_price, sl FROM trades "
+            "WHERE close_time IS NULL"
+        )
+        filled = 0
+        try:
+            import MetaTrader5 as mt5
+            for row in rows:
+                if row["ticket"].isdigit() and self._backfill_trade(mt5, row):
+                    filled += 1
+        except Exception as exc:
+            self._log.error(f"Trade backfill failed: {exc}")
+        if rows:
+            self._log.info(f"Backfilled {filled} of {len(rows)} trades with no recorded close")
+
+    def _backfill_trade(self, mt5, row: dict) -> bool:
+        ticket = int(row["ticket"])
+        # None is a failed query; a non-empty result means the trade is still open.
+        still_open = mt5.positions_get(ticket=ticket)
+        if still_open is None or len(still_open) > 0:
+            return False
+        deals = mt5.history_deals_get(position=ticket) or ()
+        ins = [d for d in deals if d.entry == mt5.DEAL_ENTRY_IN]
+        outs = [d for d in deals if d.entry != mt5.DEAL_ENTRY_IN]
+        if not ins or not outs:
+            return False
+
+        last = max(outs, key=lambda d: d.time_msc)
+        volume = sum(d.volume for d in outs)
+        exit_price = round(sum(d.price * d.volume for d in outs) / volume, 5)
+        profit = round(sum(d.profit + d.swap + d.commission for d in outs), 2)
+        # Deal times are broker time, not UTC, so only their difference is used.
+        duration_sec = (last.time_msc - min(d.time_msc for d in ins)) / 1000
+        close_time = datetime.fromisoformat(row["open_time"]) + timedelta(seconds=duration_sec)
+        # MT5 knows when its own stop or target fired, not why the bot sent a close.
+        reason = {mt5.DEAL_REASON_SL: "SL", mt5.DEAL_REASON_TP: "TP"}.get(last.reason, "CLOSED")
+        self._db_exec(
+            "UPDATE trades SET close_time=?, exit_price=?, profit=?, exit_reason=?, "
+            "rr_ratio=?, duration_sec=? WHERE ticket=? AND close_time IS NULL",
+            (close_time.isoformat(), exit_price, profit, reason,
+             _calc_rr(row["direction"], row["entry_price"], exit_price, row["sl"]),
+             duration_sec, row["ticket"]),
+        )
+        return True
 
     # ── Close-reason reconciliation ────────────────────────────────────────────
 
@@ -511,6 +566,13 @@ class MonitorActor(Actor):
                 conn.close()
         except Exception:
             return []
+
+
+def _calc_rr(direction, entry, exit_price, sl) -> float | None:
+    if not entry or exit_price is None or sl is None or entry == sl:
+        return None
+    sign = -1.0 if (direction or "BUY").upper() == "SELL" else 1.0
+    return round(sign * (float(exit_price) - float(entry)) / abs(entry - sl), 2)
 
 
 def _ts_to_iso(ts_ns: int) -> str:
