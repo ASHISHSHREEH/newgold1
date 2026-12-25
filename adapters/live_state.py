@@ -1,0 +1,29 @@
+"""
+Names shared by the MT5 execution client and the strategies.
+
+The execution client keeps the state of each position and of the account in the
+Nautilus cache, and listens for stop changes. This module does not import
+MetaTrader5, so strategies can use it in backtests, where the state is absent.
+"""
+
+import json
+
+# msgbus endpoint: send {"ticket": int, "sl": float | None, "tp": float | None}
+MODIFY_SLTP_ENDPOINT = "MT5.modify_sltp"
+
+# {"equity", "day_pnl"} in account currency; day_pnl counts open trades too.
+ACCOUNT_KEY = "mt5.account"
+
+
+def position_key(ticket) -> str:
+    """{"sl", "tp", "profit"}: broker levels (None = not set), profit in account currency."""
+    return f"mt5.position.{ticket}"
+
+
+def write_state(cache, key: str, state: dict) -> None:
+    cache.add(key, json.dumps(state).encode())
+
+
+def read_state(cache, key: str) -> dict | None:
+    raw = cache.get(key)
+    return json.loads(raw) if raw else None

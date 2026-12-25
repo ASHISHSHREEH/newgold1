@@ -36,6 +36,7 @@ from nautilus_trader.model.enums import BarAggregation
 from nautilus_trader.model.identifiers import ClientId, InstrumentId, Venue
 from nautilus_trader.model.objects import Price, Quantity
 
+from adapters.broker_time import broker_ms_to_utc_ns, broker_to_utc
 from adapters.mt5.config import MT5DataClientConfig
 
 # Map (BarAggregation, step) → MT5 timeframe constant.
@@ -104,9 +105,13 @@ class MT5DataClient(LiveMarketDataClient):
         self._req_queue: queue.Queue = queue.Queue()
         self._worker: threading.Thread | None = None
         self._ready = threading.Event()  # set by worker after mt5.initialize() succeeds
-        # bar subscriptions: bar_type → last published bar time (unix seconds, 0 = not yet published)
         self._sub_bars_lock = threading.Lock()
-        self._subscribed_bars: dict[BarType, int] = {}
+        self._subscribed_bars: set[BarType] = set()
+        # bar type → broker time of the newest bar already delivered, live or as
+        # warmup history. Only the worker thread touches this.
+        self._last_bar_time: dict[BarType, int] = {}
+        self._awaiting_history: set[BarType] = set()
+        self._next_terminal_check = 0.0
 
     # -------------------------------------------------------------------------
     # Lifecycle (called on the event loop thread by LiveMarketDataClient)
@@ -125,11 +130,10 @@ class MT5DataClient(LiveMarketDataClient):
         # thread-pool thread so the loop stays responsive.
         await self._loop.run_in_executor(None, self._ready.wait, 10.0)
         if not self._ready.is_set() or not self._worker.is_alive():
-            self._log.error(
+            raise RuntimeError(
                 "MT5 worker failed to initialise within 10 seconds — "
                 "check that the MetaTrader5 terminal is running"
             )
-            return
         self._log.info(
             f"MT5 worker thread started (poll_interval={self._config.poll_interval_secs}s)"
         )
@@ -156,14 +160,13 @@ class MT5DataClient(LiveMarketDataClient):
     async def _subscribe_bars(self, command: SubscribeBars) -> None:
         bar_type = command.bar_type
         with self._sub_bars_lock:
-            if bar_type not in self._subscribed_bars:
-                self._subscribed_bars[bar_type] = 0
+            self._subscribed_bars.add(bar_type)
         self._add_subscription_bars(bar_type)
 
     async def _unsubscribe_bars(self, command: UnsubscribeBars) -> None:
         bar_type = command.bar_type
         with self._sub_bars_lock:
-            self._subscribed_bars.pop(bar_type, None)
+            self._subscribed_bars.discard(bar_type)
         self._remove_subscription_bars(bar_type)
 
     # -------------------------------------------------------------------------
@@ -171,17 +174,28 @@ class MT5DataClient(LiveMarketDataClient):
     # -------------------------------------------------------------------------
 
     async def _request_bars(self, request: RequestBars) -> None:
-        fut: asyncio.Future = self._loop.create_future()
-        self._req_queue.put_nowait(("bars", request, fut))
-        try:
-            bars: list[Bar] = await asyncio.wait_for(fut, timeout=30.0)
-        except asyncio.TimeoutError:
-            self._log.error(f"Bar request timed out after 30 seconds for {request.bar_type}")
-            return
-        except Exception as exc:
-            self._log.error(f"Bar request failed for {request.bar_type}: {exc}")
-            return
-            
+        # Until the history arrives, live bars wait: fed first, they would reach the
+        # indicators out of order.
+        with self._sub_bars_lock:
+            self._awaiting_history.add(request.bar_type)
+        delay = 2.0
+        while True:
+            fut: asyncio.Future = self._loop.create_future()
+            self._req_queue.put_nowait(("bars", request, fut))
+            try:
+                bars: list[Bar] = await asyncio.wait_for(fut, timeout=30.0)
+                break
+            except Exception as exc:
+                # MT5 often has no history yet for a symbol it has just started to
+                # download. Without it the strategy could neither trade the symbol
+                # nor manage its open positions, so keep asking.
+                self._log.error(
+                    f"Bar request failed for {request.bar_type}: {exc!r} — "
+                    f"retrying in {delay:.0f}s"
+                )
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 60.0)
+
         self._handle_bars_py(
             request.bar_type,
             bars,
@@ -195,7 +209,7 @@ class MT5DataClient(LiveMarketDataClient):
     # Worker thread — the ONLY place mt5.* may be called
     # -------------------------------------------------------------------------
 
-    def _run_worker(self) -> None:
+    def _init_kwargs(self) -> dict:
         init_kwargs: dict = {}
         if self._config.terminal_path:
             init_kwargs["path"] = self._config.terminal_path
@@ -205,7 +219,19 @@ class MT5DataClient(LiveMarketDataClient):
             init_kwargs["password"] = self._config.password
         if self._config.server:
             init_kwargs["server"] = self._config.server
-        if not mt5.initialize(**init_kwargs):
+        return init_kwargs
+
+    def _ensure_terminal(self) -> None:
+        """Reconnect if the terminal was closed or restarted while the bot runs."""
+        if time.monotonic() < self._next_terminal_check:
+            return
+        self._next_terminal_check = time.monotonic() + 10.0
+        if mt5.terminal_info() is None:
+            self._log.warning(f"MT5 terminal lost ({mt5.last_error()}) — reconnecting")
+            mt5.initialize(**self._init_kwargs())
+
+    def _run_worker(self) -> None:
+        if not mt5.initialize(**self._init_kwargs()):
             self._log.error(f"mt5.initialize() failed: {mt5.last_error()}")
             return  # _ready stays unset; _connect will detect thread death
 
@@ -217,6 +243,7 @@ class MT5DataClient(LiveMarketDataClient):
 
         while not self._stop_event.is_set():
             try:
+                self._ensure_terminal()
                 self._drain_request_queue()
                 self._poll_ticks()
                 self._poll_bars()
@@ -260,6 +287,7 @@ class MT5DataClient(LiveMarketDataClient):
         symbol = request.bar_type.instrument_id.symbol.value
         count = request.limit if request.limit > 0 else 1000
 
+        mt5.symbol_select(symbol, True)  # MT5 only serves symbols in Market Watch
         # pos=1 skips the currently forming bar (pos=0); warmup should only
         # include completed bars, consistent with what _poll_bars delivers.
         rates = mt5.copy_rates_from_pos(symbol, tf, 1, count)
@@ -268,60 +296,65 @@ class MT5DataClient(LiveMarketDataClient):
                 f"copy_rates_from_pos({symbol}) failed: {mt5.last_error()}"
             )
 
-        prec = self._config.price_precisions.get(symbol, 2)
-        ts_init = self._clock.timestamp_ns()
-        bars: list[Bar] = []
-        for row in rates:
-            ts_event = int(row["time"]) * 1_000_000_000  # UTC seconds → ns
-            bars.append(
-                Bar(
-                    bar_type=request.bar_type,
-                    open=Price(float(row["open"]), prec),
-                    high=Price(float(row["high"]), prec),
-                    low=Price(float(row["low"]), prec),
-                    close=Price(float(row["close"]), prec),
-                    volume=Quantity(float(row["tick_volume"]), 0),
-                    ts_event=ts_event,
-                    ts_init=ts_init,
-                )
+        if len(rates) > 0:
+            # The history already holds the newest bar, so live delivery starts after it.
+            newest = int(rates[-1]["time"])
+            self._last_bar_time[request.bar_type] = max(
+                newest, self._last_bar_time.get(request.bar_type, 0)
             )
-        return bars
+        with self._sub_bars_lock:
+            self._awaiting_history.discard(request.bar_type)
+        return [self._to_bar(request.bar_type, row) for row in rates]
+
+    def _to_bar(self, bar_type: BarType, row: Any) -> Bar:
+        prec = self._config.price_precisions.get(bar_type.instrument_id.symbol.value, 2)
+        return Bar(
+            bar_type=bar_type,
+            open=Price(float(row["open"]), prec),
+            high=Price(float(row["high"]), prec),
+            low=Price(float(row["low"]), prec),
+            close=Price(float(row["close"]), prec),
+            volume=Quantity(float(row["tick_volume"]), 0),
+            # MT5 stamps a bar with its OPEN time, on the broker's clock.
+            ts_event=int(broker_to_utc(int(row["time"]))) * 1_000_000_000,
+            ts_init=self._clock.timestamp_ns(),
+        )
 
     def _poll_bars(self) -> None:
-        """Publish a new completed bar for each subscribed bar type when available."""
+        """Publish every completed bar not delivered yet, oldest first."""
         with self._sub_bars_lock:
-            snapshot = dict(self._subscribed_bars)
+            snapshot = list(self._subscribed_bars - self._awaiting_history)
 
-        ts_init = self._clock.timestamp_ns()
-
-        for bar_type, last_time in snapshot.items():
+        for bar_type in snapshot:
             spec = bar_type.spec
             tf = _TF.get((spec.aggregation, spec.step))
             if tf is None:
                 continue
             symbol = bar_type.instrument_id.symbol.value
-            prec = self._config.price_precisions.get(symbol, 2)
+            last_time = self._last_bar_time.get(bar_type)
             # pos=1 is the last *completed* bar (pos=0 is still forming).
-            rates = mt5.copy_rates_from_pos(symbol, tf, 1, 1)
+            rates = mt5.copy_rates_from_pos(symbol, tf, 1, 5)
             if rates is None or len(rates) == 0:
                 continue
-            bar_time = int(rates[0]["time"])
-            if bar_time <= last_time:
-                continue  # no new bar since last publish
-            bar = Bar(
-                bar_type=bar_type,
-                open=Price(float(rates[0]["open"]), prec),
-                high=Price(float(rates[0]["high"]), prec),
-                low=Price(float(rates[0]["low"]), prec),
-                close=Price(float(rates[0]["close"]), prec),
-                volume=Quantity(float(rates[0]["tick_volume"]), 0),
-                ts_event=bar_time * 1_000_000_000,
-                ts_init=ts_init,
-            )
-            with self._sub_bars_lock:
-                self._subscribed_bars[bar_type] = bar_time
-            self._log.debug(f"New bar {bar_type} close={bar.close}")
-            self._loop.call_soon_threadsafe(self._handle_data_py, bar)
+            if last_time is None:
+                # First poll: this bar closed before we subscribed, and the warmup
+                # request returns it. Publishing it too would count it twice.
+                self._last_bar_time[bar_type] = int(rates[-1]["time"])
+                continue
+            if int(rates[0]["time"]) > last_time:
+                # More than 5 bars behind (e.g. the terminal was closed): fetch further back.
+                more = mt5.copy_rates_from_pos(symbol, tf, 1, 500)
+                if more is None or len(more) == 0:
+                    continue
+                rates = more
+            for row in rates:
+                bar_time = int(row["time"])
+                if bar_time <= last_time:
+                    continue
+                bar = self._to_bar(bar_type, row)
+                self._last_bar_time[bar_type] = last_time = bar_time
+                self._log.debug(f"New bar {bar_type} close={bar.close}")
+                self._loop.call_soon_threadsafe(self._handle_data_py, bar)
 
     def _poll_ticks(self) -> None:
         """Poll every subscribed symbol and publish any new ticks."""
@@ -345,7 +378,7 @@ class MT5DataClient(LiveMarketDataClient):
                 continue  # no new tick since last poll
             self._last_msc[symbol] = msc
 
-            ts_event = msc * 1_000_000  # ms → ns
+            ts_event = broker_ms_to_utc_ns(msc)
             age_ms = (now_ns - ts_event) / 1_000_000
             self._log.debug(
                 f"Tick {symbol} bid={tick.bid} ask={tick.ask} age={age_ms:.1f}ms"
