@@ -23,6 +23,7 @@ live_err.txt
 # ── Large data exports (regenerated from MT5 / the catalog) ───────────────
 gold_h1.csv
 data_h1/
+data_m15/
 catalog_multi/
 
 # ── Local safety backups (not source; see pre-short-strategy-* git tag) ───

@@ -16,7 +16,7 @@ Variants (exit logic only; entries identical):
   V4 BE no-trail  : breakeven_r=1.0, trail=off, regime_exit=on
 
 Run:
-    .venv\\Scripts\\python run_exit_variants.py --start 2022-01-01 --end 2022-12-31
+    .venv\\Scripts\\python run_exit_variants.py --start 2022-01-01 --end 2023-01-01
 """
 
 from __future__ import annotations
@@ -24,23 +24,8 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-import pandas as pd
-
-from nautilus_trader.backtest.engine import BacktestEngine, BacktestEngineConfig
-from nautilus_trader.common.config import LoggingConfig
-from nautilus_trader.model.currencies import JPY, USD
-from nautilus_trader.model.enums import AccountType, OmsType
-from nautilus_trader.model.identifiers import Venue
-from nautilus_trader.model.objects import Money
-from nautilus_trader.persistence.catalog import ParquetDataCatalog
-from nautilus_trader.risk.config import RiskEngineConfig
-
-from adapters.mt5.instrument import SYMBOL_SPECS, build_cfd_instrument, build_gold_instrument
-from strategy.multi_short import MultiShortEMA, MultiShortConfig
-
-CATALOG_PATH = Path(__file__).parent / "catalog_multi"
-VENUE = Venue("FXPRO")
-GOLD_MULT = 100
+import backtest_engine
+from strategy.multi_short import MultiShortConfig, MultiShortEMA
 
 CELLS = [("#USNDAQ100", "S1"), ("#USSPX500", "S1"), ("BITCOIN", "S4"), ("BITCOIN", "S1")]
 
@@ -53,92 +38,39 @@ VARIANTS = {
 }
 
 
-def _to_ns(s: str) -> int:
-    return int(pd.Timestamp(s, tz="UTC").value)
-
-
-def _num(x) -> float:
-    try:
-        return float(str(x).split()[0])
-    except (ValueError, IndexError):
-        return 0.0
-
-
-def _instrument(sym: str):
-    if SYMBOL_SPECS[sym]["kind"] == "currency_pair":
-        return build_gold_instrument(multiplier=GOLD_MULT)
-    return build_cfd_instrument(sym)
-
-
-def run(sym: str, detector: str, bars, exit_kwargs: dict) -> dict:
-    engine = BacktestEngine(config=BacktestEngineConfig(
-        logging=LoggingConfig(log_level="ERROR"),
-        risk_engine=RiskEngineConfig(bypass=True),
-    ))
-    engine.add_venue(venue=VENUE, oms_type=OmsType.HEDGING, account_type=AccountType.MARGIN,
-                     starting_balances=[Money(1_000_000, JPY), Money(100_000, USD)],
-                     base_currency=None)
-    engine.add_instrument(_instrument(sym))
-    engine.add_data(bars)
-    cfg = MultiShortConfig(
-        instruments=(f"{sym}.FXPRO",), bar_spec="1-HOUR-LAST-EXTERNAL",
-        fast_ema_period=20, slow_ema_period=50, atr_period=14,
-        trade_sizes={f"{sym}.FXPRO": "0.01"}, warmup_bars=200,
+def run(sym: str, detector: str, data, exit_kwargs: dict, start: str, end: str) -> dict:
+    config = MultiShortConfig(
+        instruments=(f"{sym}.FXPRO",), oms_type="HEDGING",
+        fast_ema_period=20, slow_ema_period=50, atr_period=14, warmup_bars=200,
         sl_atr_mult=1.5, tp_atr_mult=3.0, detectors=(detector,),
         pullback_atr=0.25, donchian_period=20, **exit_kwargs,
     )
-    engine.add_strategy(MultiShortEMA(config=cfg))
-    engine.run()
-    pos = engine.trader.generate_positions_report()
-    trades = wins = 0
-    pnl = aw = al = 0.0
-    if pos is not None and not pos.empty and "realized_pnl" in pos.columns:
-        p = pos["realized_pnl"].map(_num)
-        trades = len(p)
-        wins = int((p > 0).sum())
-        pnl = float(p.sum())
-        win_p = p[p > 0]
-        los_p = p[p < 0]
-        aw = float(win_p.mean()) if not win_p.empty else 0.0
-        al = float(los_p.mean()) if not los_p.empty else 0.0
-    engine.dispose()
-    ppt = pnl / trades if trades else 0.0
-    winpct = 100.0 * wins / trades if trades else 0.0
-    # payoff ratio = avg win / abs(avg loss)
-    payoff = (aw / abs(al)) if al != 0 else 0.0
-    return dict(trades=trades, winpct=winpct, pnl=pnl, ppt=ppt,
-                avg_win=aw, avg_loss=al, payoff=payoff)
+    trades = backtest_engine.run(MultiShortEMA, config, data, "H1", start, end).trades
+    r = [t["r"] for t in trades]
+    wins, losses = [x for x in r if x > 0], [x for x in r if x < 0]
+    return dict(
+        backtest_engine.summary(trades),
+        avg_win=sum(wins) / len(wins) if wins else 0.0,
+        avg_loss=sum(losses) / len(losses) if losses else 0.0,
+    )
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--start", default="2022-01-01")
-    ap.add_argument("--end", default="2022-12-31")
+    ap.add_argument("--end", default="2023-01-01")
+    ap.add_argument("--catalog", type=Path, default=backtest_engine.CATALOG_PATH)
     args = ap.parse_args()
 
-    catalog = ParquetDataCatalog(str(CATALOG_PATH))
-    start_ns, end_ns = _to_ns(args.start), _to_ns(args.end)
-
-    print(f"EXIT-LOGIC diagnostic  ({args.start} .. {args.end})")
-    print("  payoff = avg_win / |avg_loss|.  1:2 bracket's theoretical max payoff ~ 2.0")
-    print("  WTI not included; crypto/index cells only.\n")
-
+    data = backtest_engine.load(dict(CELLS), "H1", args.catalog)
+    print(f"EXIT-LOGIC diagnostic  ({args.start} .. {args.end}), in R after costs")
     for sym, det in CELLS:
-        bars = [b for b in catalog.bars(bar_types=[f"{sym}.FXPRO-1-HOUR-LAST-EXTERNAL"])
-                if start_ns <= b.ts_event <= end_ns]
-        if not bars:
-            print(f"{sym} {det}: no bars"); continue
-        print("=" * 86)
-        print(f"{sym}  detector={det}   ({len(bars):,} bars)")
-        print(f"  {'variant':<16}{'trades':>7}{'win%':>7}{'avg_win':>10}{'avg_loss':>10}"
-              f"{'payoff':>8}{'pnl/trade':>11}{'sum_pnl':>11}")
-        print("  " + "-" * 82)
+        print(f"\n{sym}  detector={det}")
+        print(f"  {'variant':<16}{'trades':>7}{'win%':>7}{'avg_win':>9}{'avg_loss':>10}{'avg_R':>8}{'t':>6}")
         for name, kw in VARIANTS.items():
-            r = run(sym, det, bars, kw)
-            print(f"  {name:<16}{r['trades']:>7}{r['winpct']:>6.1f}%"
-                  f"{r['avg_win']:>10.2f}{r['avg_loss']:>10.2f}{r['payoff']:>8.2f}"
-                  f"{r['ppt']:>11.3f}{r['pnl']:>11.2f}")
-    print("=" * 86)
+            r = run(sym, det, data, kw, args.start, args.end)
+            print(f"  {name:<16}{r['trades']:>7}{r['win%']:>6.1f}%{r['avg_win']:>9.2f}"
+                  f"{r['avg_loss']:>10.2f}{r['avg_R']:>8.3f}{r['t']:>6.1f}")
 
 
 if __name__ == "__main__":
