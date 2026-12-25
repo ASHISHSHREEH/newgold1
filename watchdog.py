@@ -44,7 +44,9 @@ DASHBOARD_PORT = 5000
 POLL_INTERVAL         = 5   # seconds between flag checks
 CRASH_RELAUNCH_WAIT   = 10  # seconds to wait after an unplanned exit
 RESTART_RELAUNCH_WAIT = 5   # seconds to wait after a requested restart
-GRACEFUL_TIMEOUT      = 15  # seconds before escalating terminate → kill
+# Closing trades takes up to 8 s if MT5 refuses at first, and recording them and
+# disconnecting up to 20 s more. Killing the bot earlier would lose that.
+GRACEFUL_TIMEOUT      = 45  # seconds before escalating terminate → kill
 
 
 def _find_python() -> str:
@@ -159,8 +161,8 @@ def _launch_short(python: str) -> subprocess.Popen:
     output tagged [short]. Own process group on Windows so CTRL_BREAK_EVENT gives
     it a graceful stop (same as the long bot).
 
-    Same start-flat caveat as the long bot: a crash-relaunch while a short is open
-    will orphan it (reconciliation=False)."""
+    Unlike the long bot it does not pick up open trades: after a crash, a short that
+    was open is left to its stop and target in MT5."""
     kwargs = {}
     if _IS_WINDOWS:
         kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP

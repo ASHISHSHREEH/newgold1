@@ -1,109 +1,55 @@
 """
-run_live_test.py — same as run_live.py but uses M1 bars + EMA(3,8).
+Try the live bot on the demo account without waiting hours for a signal.
 
-EMA(3,8) on M1 crosses every few minutes, so you can verify the full
-strategy -> order -> fill path within 5-10 minutes instead of waiting
-for an H1 EMA(20,50) cross.
+This is run_live.py with M1 bars and EMA(3,8) on GOLD only, 0.01 lot: it opens and
+closes a trade every few minutes. It has its own magic number and its own records in
+data/test/, so it does not touch the trades or the history of the live bot.
 
-Run:  .venv\Scripts\python run_live_test.py
-Stop: Ctrl+C  (on_stop will close any open position)
+Run:
+    .venv\\Scripts\\python run_live_test.py              # Ctrl+C closes its trades
+    .venv\\Scripts\\python run_live_test.py --keep-open  # Ctrl+C leaves them open; start
+                                                       # it again to see them picked up
 """
 
 from __future__ import annotations
 
-import os
+import sys
 from pathlib import Path
 
-from nautilus_trader.common.config import LoggingConfig
-from nautilus_trader.live.config import LiveDataEngineConfig, LiveExecEngineConfig, TradingNodeConfig
-from nautilus_trader.live.node import TradingNode
-from nautilus_trader.trading.config import ImportableStrategyConfig
+import msgspec
 
-from adapters.mt5.config import MT5DataClientConfig
-from adapters.mt5.exec_config import MT5ExecClientConfig
-from adapters.mt5.factories import MT5DataClientFactory, MT5ExecClientFactory
-from adapters.mt5.instrument import build_gold_instrument
+import monitor_actor
+import run_live
+from live_settings import LONG_PARAMS
 
-_env_file = Path(__file__).parent / ".env"
-if _env_file.exists():
-    for _line in _env_file.read_text(encoding="utf-8").splitlines():
-        _line = _line.strip()
-        if _line and not _line.startswith("#") and "=" in _line:
-            _k, _, _v = _line.partition("=")
-            if _v:
-                os.environ.setdefault(_k.strip(), _v.strip())
-
-_MT5_LOGIN    = int(os.environ["MT5_LOGIN"]) if os.environ.get("MT5_LOGIN") else None
-_MT5_PASSWORD = os.environ.get("MT5_PASSWORD") or None
-_MT5_SERVER   = os.environ.get("MT5_SERVER") or None
-_MT5_TERMINAL = os.environ.get("MT5_TERMINAL_PATH") or None
-
-BAR_TYPE_STR = "GOLD.FXPRO-1-MINUTE-LAST-EXTERNAL"
-
-DATA_CONFIG = MT5DataClientConfig(
-    poll_interval_secs=0.25,
-    price_precision=2,
-    symbols=("GOLD",),
-    terminal_path=_MT5_TERMINAL,
-    login=_MT5_LOGIN,
-    password=_MT5_PASSWORD,
-    server=_MT5_SERVER,
-)
-
-EXEC_CONFIG = MT5ExecClientConfig(
-    poll_interval_secs=1.0,
-    price_precision=2,
-    symbols=("GOLD",),
-    terminal_path=_MT5_TERMINAL,
-    login=_MT5_LOGIN,
-    password=_MT5_PASSWORD,
-    server=_MT5_SERVER,
-)
-
-NODE_CONFIG = TradingNodeConfig(
-    trader_id="TRADER-TEST",
-    logging=LoggingConfig(log_level="INFO"),
-    data_engine=LiveDataEngineConfig(time_bars_timestamp_on_close=True),
-    exec_engine=LiveExecEngineConfig(reconciliation=False),
-    data_clients={"MT5": DATA_CONFIG},
-    exec_clients={"MT5": EXEC_CONFIG},
-    strategies=[
-        ImportableStrategyConfig(
-            strategy_path="strategy.ema_cross:EMACross",
-            config_path="strategy.ema_cross:EMACrossConfig",
-            config=dict(
-                instrument_id="GOLD.FXPRO",
-                bar_type=BAR_TYPE_STR,
-                fast_ema_period=3,
-                slow_ema_period=8,
-                atr_period=14,
-                trade_size="0.01",
-                warmup_bars=30,
-                enter_on_trend=True,
-            ),
-        )
-    ],
-    timeout_connection=30.0,
-    timeout_reconciliation=10.0,
-    timeout_portfolio=10.0,
-    timeout_disconnection=10.0,
-)
+SYMBOLS = ("GOLD",)
+BAR_SPEC = "1-MINUTE-LAST-EXTERNAL"
+MAGIC = 20003
 
 
 def main() -> None:
-    node = TradingNode(config=NODE_CONFIG)
-    node.add_data_client_factory("MT5", MT5DataClientFactory)
-    node.add_exec_client_factory("MT5", MT5ExecClientFactory)
-    instrument = build_gold_instrument()
-    node.cache.add_instrument(instrument)
-    node.build()
-    try:
-        node.run()
-    except KeyboardInterrupt:
-        print("\nStopping...")
-    finally:
-        node.stop()
-        node.dispose()
+    keep_open = "--keep-open" in sys.argv
+    LONG_PARAMS.update(
+        instruments=("GOLD.FXPRO",),
+        external_order_claims=["GOLD.FXPRO"],
+        bar_spec=BAR_SPEC,
+        fast_ema_period=3,
+        slow_ema_period=8,
+        risk_pct=0.0,  # fixed 0.01 lot from trade_sizes
+        manage_stop=not keep_open,
+        close_on_stop=not keep_open,
+    )
+    run_live.SYMBOLS = SYMBOLS
+    run_live.BAR_SPEC = BAR_SPEC
+    run_live.DATA_CONFIG = msgspec.structs.replace(run_live.DATA_CONFIG, symbols=SYMBOLS)
+    run_live.EXEC_CONFIG = msgspec.structs.replace(run_live.EXEC_CONFIG, symbols=SYMBOLS, magic=MAGIC)
+
+    data_dir = Path(__file__).parent / "data" / "test"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    monitor_actor._DATA_DIR = data_dir
+    monitor_actor._BARS_DIR = data_dir / "bars"
+
+    run_live.main()
 
 
 if __name__ == "__main__":
