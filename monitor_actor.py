@@ -14,12 +14,13 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
 from nautilus_trader.common.actor import Actor
 from nautilus_trader.common.config import ActorConfig
-from nautilus_trader.model.data import Bar, BarType
+from nautilus_trader.model.data import Bar, BarType, QuoteTick
 from nautilus_trader.model.enums import OrderSide
 from nautilus_trader.model.events import PositionClosed, PositionOpened
 from nautilus_trader.model.identifiers import InstrumentId, Venue
@@ -30,6 +31,7 @@ from adapters.mt5.instrument import PRICE_PRECISIONS
 _DATA_DIR = Path(__file__).parent / "data"
 _DB_NAME = "trading_mt5.db"
 _STATE_NAME = "live_state.json"
+_PID_NAME = "bot.pid"
 _BARS_DIR = _DATA_DIR / "bars"
 
 
@@ -53,6 +55,8 @@ class MonitorActor(Actor):
         self._session_id: int | None = None
         self._lock = threading.Lock()
         self._last_prices: dict[str, float] = {}
+        self._live_quotes: dict[str, dict] = {}
+        self._last_state_write_ts: float = 0.0
         self._bar_buffer: list[dict] = []
         self._bar_file_counter = 0
 
@@ -60,6 +64,11 @@ class MonitorActor(Actor):
 
     def on_start(self) -> None:
         _DATA_DIR.mkdir(parents=True, exist_ok=True)
+        try:
+            import os
+            (_DATA_DIR / _PID_NAME).write_text(str(os.getpid()), encoding="utf-8")
+        except Exception:
+            pass
         self._init_db()
         self._session_id = self._new_session()
 
@@ -69,10 +78,16 @@ class MonitorActor(Actor):
             handler=self._handle_position_event,
         )
 
-        # Subscribe to bars so we can refresh live_state.json periodically
+        # Subscribe to bars and live quote ticks so live_state.json streams real-time prices & scanner data
         for iid in self._iids:
             bar_type = BarType.from_str(f"{iid}-{self._bar_spec}")
             self.subscribe_bars(bar_type)
+            self.subscribe_quote_ticks(iid)
+
+        monitor_shared.push_activity(
+            "SYSTEM",
+            f"MonitorActor started (Session #{self._session_id}) · Subscribed to {len(self._iids)} instruments",
+        )
 
         # Write immediately so the dashboard shows real data from the first request,
         # not zeros (live_state.json would otherwise stay absent until the first bar
@@ -86,9 +101,19 @@ class MonitorActor(Actor):
             topic="events.position.*",
             handler=self._handle_position_event,
         )
+        for iid in self._iids:
+            try:
+                self.unsubscribe_quote_ticks(iid)
+            except Exception:
+                pass
         if self.config.bar_archive:
             self._flush_bars()
+        monitor_shared.push_activity("SYSTEM", f"MonitorActor stopped (Session #{self._session_id})")
         self._close_session()
+        try:
+            (_DATA_DIR / _PID_NAME).unlink(missing_ok=True)
+        except Exception:
+            pass
         self._log.info("MonitorActor stopped")
 
     # ── Position event dispatcher (msgbus handler) ─────────────────────────────
@@ -121,6 +146,11 @@ class MonitorActor(Actor):
              feats.get("fast_ema"), feats.get("slow_ema"), feats.get("atr")),
         )
         self._log.info(f"MONITOR opened  {pid}  {symbol}  {direction}  entry={entry}")
+        monitor_shared.push_activity(
+            "TRADE",
+            f"Opened {direction} {symbol} ({lot_size} lots) @ {entry} (#{pid})",
+            symbol=symbol,
+        )
         self._write_live_state()
 
     # ── Position close ─────────────────────────────────────────────────────────
@@ -139,25 +169,43 @@ class MonitorActor(Actor):
         duration_ns = getattr(event, "duration_ns", None)
         duration_sec = (duration_ns / 1_000_000_000) if duration_ns else None
 
-        # realized_pnl is in quote currency (USD for most instruments)
+        # realized_pnl in Nautilus uses multiplier=1; query MT5 deal history for exact account-currency P&L when available
         profit: float | None = None
         rr: float | None = None
         pos = self.cache.position(event.position_id)
         if pos is not None and pos.realized_pnl is not None:
             profit = pos.realized_pnl.as_double()
-            row = self._db_query(
-                "SELECT sl, entry_price FROM trades WHERE ticket=?", (pid,)
-            )
-            if row and row[0]["sl"] is not None and event.avg_px_open > 0:
-                risk = abs(event.avg_px_open - row[0]["sl"])
-                if risk > 0 and profit is not None:
-                    rr = round(profit / risk, 2)
+        if pid.isdigit():
+            try:
+                import MetaTrader5 as mt5
+                deals = mt5.history_deals_get(position=int(pid))
+                if deals:
+                    out_deals = [d for d in deals if getattr(d, "entry", -1) in (1, 2, 3)]
+                    if out_deals:
+                        profit = round(sum(float(d.profit) + float(d.swap) + float(d.commission) for d in out_deals), 2)
+            except Exception:
+                pass
+        row = self._db_query(
+            "SELECT sl, entry_price, direction, lot_size FROM trades WHERE ticket=?", (pid,)
+        )
+        if row and row[0]["sl"] is not None and event.avg_px_open > 0:
+            risk = abs(event.avg_px_open - row[0]["sl"])
+            if risk > 0 and exit_price is not None:
+                d_sign = 1.0 if (row[0].get("direction") or "BUY").upper() == "BUY" else -1.0
+                rr = round(d_sign * (float(exit_price) - float(event.avg_px_open)) / risk, 2)
 
         self._db_exec(
             "UPDATE trades SET close_time=?, exit_price=?, profit=?, exit_reason=?, rr_ratio=?, "
             "mae=?, mfe=?, duration_sec=? WHERE ticket=?",
             (close_time, exit_price, profit, reason, rr,
              exc.get("mae"), exc.get("mfe"), duration_sec, pid),
+        )
+        sym_closed = event.instrument_id.symbol.value if hasattr(event, "instrument_id") else ""
+        pnl_str = f"{'+' if (profit or 0) >= 0 else ''}{profit:.2f}" if profit is not None else "—"
+        monitor_shared.push_activity(
+            "TRADE",
+            f"Closed {sym_closed} (#{pid}) via {reason} · P&L {pnl_str}" + (f" ({rr:+.2f}R)" if rr is not None else ""),
+            symbol=sym_closed,
         )
         self._log.info(
             f"MONITOR closed  {pid}  reason={reason}  profit={profit}  rr={rr}"
@@ -189,7 +237,7 @@ class MonitorActor(Actor):
             return reason
         return "TP" if abs(exit_price - tp) <= abs(exit_price - sl) else "SL"
 
-    # ── Bar handler — refresh live_state.json ──────────────────────────────────
+    # ── Bar & QuoteTick handlers — refresh live_state.json ─────────────────────
 
     def on_bar(self, bar: Bar) -> None:
         sym = bar.bar_type.instrument_id.symbol.value
@@ -197,6 +245,22 @@ class MonitorActor(Actor):
         if self.config.bar_archive:
             self._buffer_bar(bar)
         self._write_live_state()
+
+    def on_quote_tick(self, tick: QuoteTick) -> None:
+        sym = tick.instrument_id.symbol.value
+        bid = float(tick.bid_price)
+        ask = float(tick.ask_price)
+        prec = PRICE_PRECISIONS.get(sym, 2)
+        self._last_prices[sym] = bid
+        self._live_quotes[sym] = {
+            "bid": round(bid, prec),
+            "ask": round(ask, prec),
+            "spread": round(ask - bid, prec),
+            "ts": _ts_to_iso(tick.ts_event),
+        }
+        now_mono = time.monotonic()
+        if now_mono - self._last_state_write_ts >= 2.0:
+            self._write_live_state()
 
     # ── Bar archive → Parquet (data/bars/) ─────────────────────────────────────
 
@@ -278,6 +342,7 @@ class MonitorActor(Actor):
                     self._log.warning(f"upnl calc failed for {pos.id}: {exc}")
                 pid = str(pos.id)
                 sltp = monitor_shared.get_pos_sltp(pid)
+                prec = PRICE_PRECISIONS.get(sym, 2)
                 open_pos.append({
                     "ticket":        pid,
                     "symbol":        sym,
@@ -286,14 +351,47 @@ class MonitorActor(Actor):
                     "current_price": round(float(cur_price), 5),
                     "volume":        float(pos.quantity),
                     "profit":        round(float(upnl), 2),
-                    "sl":            round(sltp["sl"], 2) if sltp.get("sl") is not None else None,
-                    "tp":            round(sltp["tp"], 2) if sltp.get("tp") is not None else None,
+                    "sl":            round(sltp["sl"], prec) if sltp.get("sl") is not None else None,
+                    "tp":            round(sltp["tp"], prec) if sltp.get("tp") is not None else None,
                 })
 
+        # Build live market scanner across all watched instruments
+        signals = monitor_shared.get_all_symbol_signals()
+        market_quotes: dict[str, dict] = {}
+        for iid in self._iids:
+            sym = iid.symbol.value
+            prec = PRICE_PRECISIONS.get(sym, 2)
+            q = self._live_quotes.get(sym, {})
+            sig = signals.get(sym, {})
+            last_px = q.get("bid") or self._last_prices.get(sym) or sig.get("last_bar_close")
+            fast_v = sig.get("fast_ema")
+            slow_v = sig.get("slow_ema")
+            atr_v = sig.get("atr")
+            market_quotes[sym] = {
+                "symbol": sym,
+                "bid": round(float(last_px), prec) if last_px is not None else None,
+                "ask": q.get("ask"),
+                "spread": q.get("spread"),
+                "ts": q.get("ts") or sig.get("updated_at"),
+                "fast_ema": round(float(fast_v), prec) if fast_v is not None else None,
+                "slow_ema": round(float(slow_v), prec) if slow_v is not None else None,
+                "ema_diff": round(float(fast_v - slow_v), prec) if (fast_v is not None and slow_v is not None) else None,
+                "atr": round(float(atr_v), prec) if atr_v is not None else None,
+                "trend": sig.get("trend", "WARMUP"),
+                "warmup_done": bool(sig.get("warmup_done", False)),
+            }
+
+        self._last_state_write_ts = time.monotonic()
+        # NOTE: open_pos["profit"] is a crude points×qty value in quote currency,
+        # NOT account currency (JPY), so it must not be summed into equity. The
+        # dashboard overlays MT5's true account equity when connected; when it
+        # can't reach MT5, reporting balance alone is better than a wrong figure.
         state = {
             "balance":        round(balance, 2),
             "equity":         round(balance, 2),
             "open_positions": open_pos,
+            "market_quotes":  market_quotes,
+            "activity_feed":  monitor_shared.get_activity_feed(50),
             "last_scan_time": datetime.now(timezone.utc).isoformat(),
             "mt5_connected":  True,
         }
