@@ -25,6 +25,8 @@ from pathlib import Path
 
 import pandas as pd
 
+from adapters.broker_time import broker_to_utc
+
 _DATA_DIR = Path(__file__).parent / "data"
 _DB_PATH = _DATA_DIR / "trading_mt5.db"
 _BARS_DIR = _DATA_DIR / "bars"
@@ -50,13 +52,21 @@ def load_bars() -> pd.DataFrame | None:
     """Load all archived bars, with pre-computed pre-entry returns per symbol."""
     if not _BARS_DIR.exists() or not any(_BARS_DIR.glob("*.parquet")):
         return None
-    bars = pd.read_parquet(_BARS_DIR)
+    bars = pd.concat([pd.read_parquet(f) for f in _BARS_DIR.glob("*.parquet")], ignore_index=True)
     if bars.empty:
         return None
-    bars["dt"] = pd.to_datetime(bars["ts_event"], utc=True)
+    opened = bars["ts_event_ns"] / 1e9
+    if "is_utc" not in bars:
+        bars["is_utc"] = False
+    # Older files hold broker time labelled as UTC.
+    opened = opened.where(bars["is_utc"].eq(True), opened.map(broker_to_utc))
+    # Bars are stamped with their open. A trade may only see bars that have closed.
+    step, unit = bars["bar_type"].str.extract(r"-(\d+)-(MINUTE|HOUR|DAY)-").T.values
+    secs = pd.Series(step, dtype=float) * pd.Series(unit).map({"MINUTE": 60, "HOUR": 3600, "DAY": 86400})
+    bars["dt"] = pd.to_datetime(opened + secs, unit="s", utc=True)
     # De-dup (restarts re-request overlapping warmup bars) and order per symbol.
     bars = (
-        bars.drop_duplicates(subset=["symbol", "ts_event_ns"])
+        bars.drop_duplicates(subset=["symbol", "dt"])
         .sort_values(["symbol", "dt"])
         .reset_index(drop=True)
     )
@@ -95,7 +105,7 @@ def add_trade_features(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def join_bar_context(trades: pd.DataFrame, bars: pd.DataFrame) -> pd.DataFrame:
-    """Attach the most recent bar at/before each trade's entry (merge_asof)."""
+    """Attach the last bar that closed at/before each trade's entry (merge_asof)."""
     cols = ["symbol", "dt", "ret_1", "ret_4", "ret_8", "close"]
     right = bars[cols].rename(columns={"close": "bar_close_at_entry"})
     left = trades.dropna(subset=["open_dt"]).sort_values("open_dt")

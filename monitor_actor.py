@@ -15,7 +15,7 @@ import json
 import sqlite3
 import threading
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 
 from nautilus_trader.common.actor import Actor
@@ -26,6 +26,8 @@ from nautilus_trader.model.events import PositionClosed, PositionOpened
 from nautilus_trader.model.identifiers import InstrumentId, Venue
 
 import monitor_shared
+from adapters.live_state import ACCOUNT_KEY, position_key, read_state
+from adapters.broker_time import broker_to_utc
 from adapters.mt5.instrument import PRICE_PRECISIONS
 
 _DATA_DIR = Path(__file__).parent / "data"
@@ -174,12 +176,10 @@ class MonitorActor(Actor):
         duration_ns = getattr(event, "duration_ns", None)
         duration_sec = (duration_ns / 1_000_000_000) if duration_ns else None
 
-        # realized_pnl in Nautilus uses multiplier=1; query MT5 deal history for exact account-currency P&L when available
+        # Only MT5 knows the profit in account currency. If its history lags, the
+        # column stays empty and is filled from MT5 later.
         profit: float | None = None
         rr: float | None = None
-        pos = self.cache.position(event.position_id)
-        if pos is not None and pos.realized_pnl is not None:
-            profit = pos.realized_pnl.as_double()
         if pid.isdigit():
             try:
                 import MetaTrader5 as mt5
@@ -187,6 +187,8 @@ class MonitorActor(Actor):
                 if deals:
                     out_deals = [d for d in deals if getattr(d, "entry", -1) in (1, 2, 3)]
                     if out_deals:
+                        if reason == "CLOSED":  # not closed by the strategy
+                            reason = _broker_reason(mt5, out_deals[-1])
                         profit = round(sum(float(d.profit) + float(d.swap) + float(d.commission) for d in out_deals), 2)
             except Exception:
                 pass
@@ -224,7 +226,7 @@ class MonitorActor(Actor):
         """
         rows = self._db_query(
             "SELECT ticket, direction, open_time, entry_price, sl FROM trades "
-            "WHERE close_time IS NULL"
+            "WHERE close_time IS NULL OR profit IS NULL"
         )
         filled = 0
         try:
@@ -235,7 +237,7 @@ class MonitorActor(Actor):
         except Exception as exc:
             self._log.error(f"Trade backfill failed: {exc}")
         if rows:
-            self._log.info(f"Backfilled {filled} of {len(rows)} trades with no recorded close")
+            self._log.info(f"Backfilled {filled} of {len(rows)} incomplete trades")
 
     def _backfill_trade(self, mt5, row: dict) -> bool:
         ticket = int(row["ticket"])
@@ -253,14 +255,14 @@ class MonitorActor(Actor):
         volume = sum(d.volume for d in outs)
         exit_price = round(sum(d.price * d.volume for d in outs) / volume, 5)
         profit = round(sum(d.profit + d.swap + d.commission for d in outs), 2)
-        # Deal times are broker time, not UTC, so only their difference is used.
-        duration_sec = (last.time_msc - min(d.time_msc for d in ins)) / 1000
-        close_time = datetime.fromisoformat(row["open_time"]) + timedelta(seconds=duration_sec)
-        # MT5 knows when its own stop or target fired, not why the bot sent a close.
-        reason = {mt5.DEAL_REASON_SL: "SL", mt5.DEAL_REASON_TP: "TP"}.get(last.reason, "CLOSED")
+        opened = broker_to_utc(min(d.time_msc for d in ins) / 1000)
+        closed = broker_to_utc(last.time_msc / 1000)
+        duration_sec = closed - opened
+        close_time = datetime.fromtimestamp(closed, tz=timezone.utc)
+        reason = _broker_reason(mt5, last)
         self._db_exec(
-            "UPDATE trades SET close_time=?, exit_price=?, profit=?, exit_reason=?, "
-            "rr_ratio=?, duration_sec=? WHERE ticket=? AND close_time IS NULL",
+            "UPDATE trades SET close_time=?, exit_price=?, profit=?, "
+            "exit_reason=COALESCE(exit_reason, ?), rr_ratio=?, duration_sec=? WHERE ticket=?",
             (close_time.isoformat(), exit_price, profit, reason,
              _calc_rr(row["direction"], row["entry_price"], exit_price, row["sl"]),
              duration_sec, row["ticket"]),
@@ -330,6 +332,8 @@ class MonitorActor(Actor):
             "low":         float(bar.low),
             "close":       float(bar.close),
             "volume":      float(bar.volume),
+            # Files without this column hold broker time (UTC+2/+3) labelled as UTC.
+            "is_utc":      True,
         })
         if len(self._bar_buffer) >= self.config.bar_flush_every:
             self._flush_bars()
@@ -387,14 +391,8 @@ class MonitorActor(Actor):
             for pos in self.cache.positions_open(instrument_id=iid):
                 sym = pos.instrument_id.symbol.value
                 cur_price = self._last_prices.get(sym, pos.avg_px_open)
-                upnl = 0.0
-                try:
-                    entry_px = float(pos.avg_px_open)
-                    qty      = float(pos.quantity)
-                    side_mult = 1.0 if pos.entry == OrderSide.BUY else -1.0
-                    upnl = side_mult * (cur_price - entry_px) * qty
-                except Exception as exc:
-                    self._log.warning(f"upnl calc failed for {pos.id}: {exc}")
+                # MT5's own figure, in account currency. None until MT5 reported it.
+                upnl = (read_state(self.cache, position_key(pos.id)) or {}).get("profit")
                 pid = str(pos.id)
                 sltp = monitor_shared.get_pos_sltp(pid)
                 prec = PRICE_PRECISIONS.get(sym, 2)
@@ -405,7 +403,7 @@ class MonitorActor(Actor):
                     "entry_price":   round(float(pos.avg_px_open), 5),
                     "current_price": round(float(cur_price), 5),
                     "volume":        float(pos.quantity),
-                    "profit":        round(float(upnl), 2),
+                    "profit":        upnl,
                     "sl":            round(sltp["sl"], prec) if sltp.get("sl") is not None else None,
                     "tp":            round(sltp["tp"], prec) if sltp.get("tp") is not None else None,
                 })
@@ -437,13 +435,10 @@ class MonitorActor(Actor):
             }
 
         self._last_state_write_ts = time.monotonic()
-        # NOTE: open_pos["profit"] is a crude points×qty value in quote currency,
-        # NOT account currency (JPY), so it must not be summed into equity. The
-        # dashboard overlays MT5's true account equity when connected; when it
-        # can't reach MT5, reporting balance alone is better than a wrong figure.
+        account = read_state(self.cache, ACCOUNT_KEY) or {}
         state = {
             "balance":        round(balance, 2),
-            "equity":         round(balance, 2),
+            "equity":         round(account.get("equity", balance), 2),
             "open_positions": open_pos,
             "market_quotes":  market_quotes,
             "activity_feed":  monitor_shared.get_activity_feed(50),
@@ -566,6 +561,11 @@ class MonitorActor(Actor):
                 conn.close()
         except Exception:
             return []
+
+
+def _broker_reason(mt5, deal) -> str:
+    """MT5 knows when its own stop or target fired, not why the bot sent a close."""
+    return {mt5.DEAL_REASON_SL: "SL", mt5.DEAL_REASON_TP: "TP"}.get(deal.reason, "CLOSED")
 
 
 def _calc_rr(direction, entry, exit_price, sl) -> float | None:
