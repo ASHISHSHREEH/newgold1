@@ -6,7 +6,8 @@
   or the reference clone at D:\projects\nautilus-src before using any class.
 - Do not modify anything in D:\projects\nautilus-src. Read-only reference.
 - Do not vendor or copy Nautilus source into this repo. It's a pip dependency.
-- MT5 connection code (adapters/mt5/) is written by hand. Do not generate it.
+- MT5 connection code (adapters/mt5/): aash allowed Claude to change it (2026-12-25).
+  Put changes in their own commit and test them on tests/fake_mt5.py, then on demo.
 
 ## Broker facts (verified, do not guess)
 - Symbol: GOLD  (XAUUSD does not exist on FxPro)
@@ -14,6 +15,8 @@
 - Account currency: JPY  (not USD)
 - Margin mode: retail hedging -> OmsType.HEDGING (not NETTING)
 - Venue: FXPRO
+- MT5 times are broker time (EU daylight saving, UTC+2/+3), not UTC.
+  Convert with adapters/broker_time.py.
 
 ## Data
 - Source: MetaTrader5 package, local terminal only

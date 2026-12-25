@@ -8,11 +8,20 @@ submits work via _req_queue (asyncio.Future is resolved back on the loop).
 
 Order flow (market orders)
 --------------------------
-1. _submit_order queues ("submit", command, future)
-2. Worker calls mt5.order_send(); resolves future with
-   (retcode, order_ticket, deal_ticket, fill_price, fill_volume, mt5_pos_ticket, err)
-3. Event loop generates OrderAccepted then OrderFilled.
-   venue_position_id = PositionId(str(mt5_pos_ticket))
+1. _submit_order queues ("submit", command, close ticket, future)
+2. Worker calls mt5.order_send(), confirms what really filled, and resolves the
+   future with an OrderResult. An unclear reply (timeout, lost connection) is
+   checked against the account before the order is called rejected.
+3. Event loop generates OrderAccepted, one OrderFilled per fill, and OrderCanceled
+   for any part that did not fill.
+   venue_position_id = PositionId(str(mt5 position ticket))
+
+Position watch
+--------------
+Once per poll the worker compares the account with what it has reported. A trade
+closed by the broker (SL/TP), the dashboard or by hand is reported with its real
+closing deal, and a late fill is reported as a new position. Only positions with
+this client's magic number are considered.
 
 Closing positions
 -----------------
@@ -26,6 +35,8 @@ import asyncio
 import queue
 import threading
 import time
+from dataclasses import dataclass, field
+from decimal import Decimal
 from typing import Any
 
 import MetaTrader5 as mt5
@@ -59,6 +70,7 @@ from nautilus_trader.model.enums import (
     OrderSide,
     OrderStatus,
     OrderType,
+    PositionSide,
     TimeInForce,
 )
 from nautilus_trader.model.identifiers import (
@@ -73,7 +85,38 @@ from nautilus_trader.model.identifiers import (
 )
 from nautilus_trader.model.objects import AccountBalance, Currency, Money, Price, Quantity
 
+from adapters.live_state import ACCOUNT_KEY, MODIFY_SLTP_ENDPOINT, position_key, write_state
+from adapters.broker_time import broker_ms_to_utc_ns, utc_to_broker
 from adapters.mt5.exec_config import MT5ExecClientConfig
+
+# How long to look for a fill after an unclear reply before calling it rejected.
+_CONFIRM_SECS = 10.0
+
+# Replies that leave open whether the order was executed.
+_UNCLEAR_RETCODES = frozenset({
+    10008,  # PLACED: accepted, fill not reported yet
+    10011,  # ERROR: request processing error
+    10012,  # TIMEOUT
+    10028,  # LOCKED: request locked for processing
+    10031,  # CONNECTION: no connection with the trade server
+})
+
+
+@dataclass(frozen=True)
+class Fill:
+    trade_id: int
+    price: float
+    volume: float
+
+
+@dataclass(frozen=True)
+class OrderResult:
+    """What an order really did. No fills means it was rejected."""
+
+    fills: list[Fill] = field(default_factory=list)
+    order_ticket: int = 0
+    position_ticket: int = 0
+    error: str = ""
 
 
 class MT5ExecutionClient(LiveExecutionClient):
@@ -108,6 +151,11 @@ class MT5ExecutionClient(LiveExecutionClient):
         self._worker: threading.Thread | None = None
         self._ready = threading.Event()
         self._poll_interval = config.poll_interval_secs
+        # Worker-thread state for the position watch.
+        self._known: dict[int, float] | None = None  # ticket → volume; None before first look
+        self._reported_deals: set[int] = set()       # closing deals already turned into fills
+        self._next_reconnect = 0.0
+        self._next_account_check = 0.0
 
     # -------------------------------------------------------------------------
     # Lifecycle
@@ -128,18 +176,12 @@ class MT5ExecutionClient(LiveExecutionClient):
         self._set_account_id(AccountId("MT5-001"))
 
         if not self._ready.is_set() or not self._worker.is_alive():
-            self._log.error(
+            # Fail the connection: trading blind is worse than not starting.
+            raise RuntimeError(
                 "MT5 exec worker failed to start within 10 seconds — "
                 "check that the MetaTrader5 terminal is running and Algo Trading is enabled"
             )
-            from nautilus_trader.model.currencies import JPY
-            self.generate_account_state(
-                balances=[AccountBalance(total=Money(0, JPY), locked=Money(0, JPY), free=Money(0, JPY))],
-                margins=[],
-                reported=False,
-                ts_event=self._clock.timestamp_ns(),
-            )
-            return
+        self._msgbus.register(endpoint=MODIFY_SLTP_ENDPOINT, handler=self._on_modify_sltp)
         self._log.info("MT5 execution client connected", LogColor.GREEN)
         # Report initial account state
         fut: asyncio.Future = self._loop.create_future()
@@ -167,6 +209,9 @@ class MT5ExecutionClient(LiveExecutionClient):
 
     async def _disconnect(self) -> None:
         self._stop_event.set()
+        self._req_queue.put_nowait(None)  # wake the worker
+        if MODIFY_SLTP_ENDPOINT in self._msgbus.endpoints():
+            self._msgbus.deregister(endpoint=MODIFY_SLTP_ENDPOINT, handler=self._on_modify_sltp)
         if self._worker is not None:
             self._worker.join(timeout=10.0)
             self._worker = None
@@ -185,73 +230,81 @@ class MT5ExecutionClient(LiveExecutionClient):
             except (ValueError, TypeError):
                 pass
 
+        def reject(reason: str) -> None:
+            self.generate_order_rejected(
+                strategy_id=command.strategy_id,
+                instrument_id=command.instrument_id,
+                client_order_id=command.order.client_order_id,
+                reason=reason,
+                ts_event=self._clock.timestamp_ns(),
+            )
+
+        if self._worker is None or not self._worker.is_alive():
+            reject("MT5 exec worker is not running")
+            return
+
         fut: asyncio.Future = self._loop.create_future()
         self._req_queue.put_nowait(("submit", command, mt5_close_ticket, fut))
-        try:
-            result = await asyncio.wait_for(fut, timeout=30.0)
-        except asyncio.TimeoutError:
-            self.generate_order_rejected(
-                strategy_id=command.strategy_id,
-                instrument_id=command.instrument_id,
-                client_order_id=command.order.client_order_id,
-                reason="Order submission timed out",
-                ts_event=self._clock.timestamp_ns(),
-            )
-            return
-        except Exception as exc:
-            self.generate_order_rejected(
-                strategy_id=command.strategy_id,
-                instrument_id=command.instrument_id,
-                client_order_id=command.order.client_order_id,
-                reason=str(exc),
-                ts_event=self._clock.timestamp_ns(),
-            )
+        while True:
+            try:
+                # No reply is not a rejection: the order may still fill. Keep waiting.
+                result: OrderResult = await asyncio.wait_for(asyncio.shield(fut), timeout=30.0)
+                break
+            except asyncio.TimeoutError:
+                self._log.error(
+                    f"No reply from MT5 yet for {command.order.client_order_id} — still waiting"
+                )
+            except Exception as exc:
+                reject(str(exc))
+                return
+
+        if not result.fills:
+            reject(result.error)
             return
 
-        retcode, order_ticket, deal_ticket, fill_price, fill_volume, mt5_pos_ticket, err = result
-        ts = self._clock.timestamp_ns()
-
-        if retcode != mt5.TRADE_RETCODE_DONE:
-            self.generate_order_rejected(
-                strategy_id=command.strategy_id,
-                instrument_id=command.instrument_id,
-                client_order_id=command.order.client_order_id,
-                reason=f"MT5 retcode {retcode}: {err}",
-                ts_event=ts,
-            )
-            return
-
-        venue_order_id = VenueOrderId(str(order_ticket))
+        venue_order_id = VenueOrderId(str(result.order_ticket))
         self.generate_order_accepted(
             strategy_id=command.strategy_id,
             instrument_id=command.instrument_id,
             client_order_id=command.order.client_order_id,
             venue_order_id=venue_order_id,
-            ts_event=ts,
+            ts_event=self._clock.timestamp_ns(),
         )
-
-        venue_position_id = PositionId(str(mt5_pos_ticket)) if mt5_pos_ticket else None
 
         symbol = command.order.instrument_id.symbol.value
         price_prec = self._config.price_precisions.get(symbol, 2)
         size_prec = self._config.size_precisions.get(symbol, 2)
 
-        self.generate_order_filled(
-            strategy_id=command.strategy_id,
-            instrument_id=command.instrument_id,
-            client_order_id=command.order.client_order_id,
-            venue_order_id=venue_order_id,
-            venue_position_id=venue_position_id,
-            trade_id=TradeId(str(deal_ticket)),
-            order_side=command.order.side,
-            order_type=command.order.order_type,
-            last_qty=Quantity(fill_volume, size_prec),
-            last_px=Price(fill_price, price_prec),
-            quote_currency=USD,
-            commission=Money(0, USD),
-            liquidity_side=LiquiditySide.TAKER,
-            ts_event=ts,
-        )
+        for fill in result.fills:
+            self.generate_order_filled(
+                strategy_id=command.strategy_id,
+                instrument_id=command.instrument_id,
+                client_order_id=command.order.client_order_id,
+                venue_order_id=venue_order_id,
+                venue_position_id=PositionId(str(result.position_ticket)),
+                trade_id=TradeId(str(fill.trade_id)),
+                order_side=command.order.side,
+                order_type=command.order.order_type,
+                last_qty=Quantity(fill.volume, size_prec),
+                last_px=Price(fill.price, price_prec),
+                quote_currency=USD,
+                commission=Money(0, USD),
+                liquidity_side=LiquiditySide.TAKER,
+                ts_event=self._clock.timestamp_ns(),
+            )
+
+        filled = round(sum(fill.volume for fill in result.fills), size_prec)
+        if filled < float(command.order.quantity):
+            self._log.warning(
+                f"{command.order.client_order_id} filled {filled} of {command.order.quantity} lots"
+            )
+            self.generate_order_canceled(
+                strategy_id=command.strategy_id,
+                instrument_id=command.instrument_id,
+                client_order_id=command.order.client_order_id,
+                venue_order_id=venue_order_id,
+                ts_event=self._clock.timestamp_ns(),
+            )
 
         # Refresh account state after each fill
         self._req_queue.put_nowait(("account_async",))
@@ -270,10 +323,12 @@ class MT5ExecutionClient(LiveExecutionClient):
         raise NotImplementedError("ModifyOrder not supported for MT5 market orders")
 
     # -------------------------------------------------------------------------
-    # Broker-side SL/TP modification (additive - used by the short strategy's
-    # broker-side protection; the live long-only EMACross never calls this,
-    # so its behavior is unchanged).
+    # Broker-side SL/TP modification
     # -------------------------------------------------------------------------
+
+    def _on_modify_sltp(self, msg: dict) -> None:
+        """Handler for MODIFY_SLTP_ENDPOINT, so strategies can move a broker stop."""
+        self.create_task(self.modify_position_sltp(msg["ticket"], msg["sl"], msg["tp"]))
 
     async def modify_position_sltp(
         self, position_ticket: int, sl: float | None, tp: float | None
@@ -281,9 +336,10 @@ class MT5ExecutionClient(LiveExecutionClient):
         """
         Update the venue-side SL/TP of an existing MT5 position (TRADE_ACTION_SLTP).
 
-        Returns True on TRADE_RETCODE_DONE. A 10016 (INVALID_STOPS) rejection is
-        treated as benign - the requested stop is inside the broker's freeze
-        distance - so the caller should keep the previous stop and retry later.
+        A level passed as None is left as it is. Returns True on success. A 10016
+        (INVALID_STOPS) rejection is treated as benign - the requested stop is inside
+        the broker's freeze distance - so the caller should keep the previous stop and
+        retry later.
         Proven against FxPro demo in tests/test_sltp_modify.py.
         """
         fut: asyncio.Future = self._loop.create_future()
@@ -329,13 +385,86 @@ class MT5ExecutionClient(LiveExecutionClient):
     async def generate_position_status_reports(
         self, command: GeneratePositionStatusReports
     ) -> list[PositionStatusReport]:
-        return []
+        fut: asyncio.Future = self._loop.create_future()
+        self._req_queue.put_nowait(("positions", fut))
+        # Raises if MT5 cannot be read; the node must not start as if it were flat.
+        positions = await asyncio.wait_for(fut, timeout=30.0)
+        reports = [self._position_report(p) for p in positions]
+        if command.instrument_id is not None:
+            reports = [r for r in reports if r.instrument_id == command.instrument_id]
+        return reports
+
+    def _instrument_id(self, symbol: str) -> InstrumentId:
+        return InstrumentId.from_str(f"{symbol}.FXPRO")
+
+    def _position_report(self, p: Any) -> PositionStatusReport:
+        return PositionStatusReport(
+            account_id=self.account_id,
+            instrument_id=self._instrument_id(p.symbol),
+            position_side=(
+                PositionSide.LONG if p.type == mt5.POSITION_TYPE_BUY else PositionSide.SHORT
+            ),
+            quantity=Quantity(p.volume, self._config.size_precisions.get(p.symbol, 2)),
+            report_id=UUID4(),
+            ts_last=broker_ms_to_utc_ns(p.time_msc),
+            ts_init=self._clock.timestamp_ns(),
+            venue_position_id=PositionId(str(p.ticket)),
+            avg_px_open=Decimal(str(p.price_open)),
+        )
+
+    # -------------------------------------------------------------------------
+    # Position watch — event loop side
+    # -------------------------------------------------------------------------
+
+    def _publish_position_states(self, states: dict[int, dict]) -> None:
+        for ticket, state in states.items():
+            write_state(self._cache, position_key(ticket), state)
+
+    def _report_late_position(self, p: Any) -> None:
+        if self._cache.position(PositionId(str(p.ticket))) is not None:
+            return
+        self._log.warning(f"Position {p.ticket} ({p.symbol}) filled late — now tracked")
+        self._send_position_status_report(self._position_report(p))
+
+    def _report_external_close(self, deal: Any) -> None:
+        """Turn a closing deal this client did not send into a fill."""
+        position_id = PositionId(str(deal.position_id))
+        position = self._cache.position(position_id)
+        if position is None or position.is_closed:
+            return
+        self._log.warning(
+            f"Position {position_id} ({deal.symbol}): {deal.volume} lots closed outside "
+            f"the bot at {deal.price}"
+        )
+        quantity = Quantity(deal.volume, self._config.size_precisions.get(deal.symbol, 2))
+        ts = broker_ms_to_utc_ns(deal.time_msc)
+        self._send_order_status_report(
+            OrderStatusReport(
+                account_id=self.account_id,
+                instrument_id=position.instrument_id,
+                venue_order_id=VenueOrderId(f"D{deal.ticket}"),
+                venue_position_id=position_id,
+                order_side=OrderSide.SELL if position.is_long else OrderSide.BUY,
+                order_type=OrderType.MARKET,
+                time_in_force=TimeInForce.IOC,
+                order_status=OrderStatus.FILLED,
+                quantity=quantity,
+                filled_qty=quantity,
+                avg_px=Decimal(str(deal.price)),
+                reduce_only=True,
+                report_id=UUID4(),
+                ts_accepted=ts,
+                ts_last=ts,
+                ts_init=self._clock.timestamp_ns(),
+            )
+        )
+        self._req_queue.put_nowait(("account_async",))
 
     # -------------------------------------------------------------------------
     # Worker thread — the ONLY place mt5.* may be called
     # -------------------------------------------------------------------------
 
-    def _run_worker(self) -> None:
+    def _init_kwargs(self) -> dict:
         init_kwargs: dict = {}
         if self._config.terminal_path:
             init_kwargs["path"] = self._config.terminal_path
@@ -345,140 +474,261 @@ class MT5ExecutionClient(LiveExecutionClient):
             init_kwargs["password"] = self._config.password
         if self._config.server:
             init_kwargs["server"] = self._config.server
-        if not mt5.initialize(**init_kwargs):
+        return init_kwargs
+
+    def _run_worker(self) -> None:
+        if not mt5.initialize(**self._init_kwargs()):
             self._log.error(f"mt5.initialize() failed: {mt5.last_error()}")
             return
 
         self._log.info("MT5 exec worker started")
         self._ready.set()
 
+        next_poll = 0.0
         while not self._stop_event.is_set():
             try:
-                self._drain_queue()
+                # Orders are sent as soon as they are queued; the timeout only paces
+                # the position watch.
+                item = self._req_queue.get(timeout=max(0.0, next_poll - time.monotonic()))
+            except queue.Empty:
+                item = None
+            try:
+                if item is not None:
+                    self._handle_request(item)
+                if time.monotonic() >= next_poll:
+                    next_poll = time.monotonic() + self._poll_interval
+                    self._watch_positions()
             except Exception as exc:
                 self._log.error(f"MT5 exec worker error (continuing): {exc}")
-            time.sleep(self._poll_interval)
 
         mt5.shutdown()
         self._log.info("MT5 exec worker stopped")
 
-    def _drain_queue(self) -> None:
-        while True:
-            try:
-                item = self._req_queue.get_nowait()
-            except queue.Empty:
-                break
+    def _handle_request(self, item: tuple) -> None:
+        kind = item[0]
+        if kind == "account_async":
+            # Fire-and-forget account refresh after a fill
+            state = self._query_account_state()
+            if state:
+                self._loop.call_soon_threadsafe(self._deferred_account_state, *state)
+            return
 
-            kind = item[0]
-
+        fut = item[-1]
+        result, error = None, None
+        try:
             if kind == "submit":
-                _, command, mt5_close_ticket, fut = item
-                result = self._send_order(command, mt5_close_ticket)
-                self._loop.call_soon_threadsafe(_resolve_future, fut, result, None)
-
+                result = self._send_order(item[1], item[2])
             elif kind == "account":
-                _, fut = item
-                state = self._query_account_state()
-                self._loop.call_soon_threadsafe(_resolve_future, fut, state, None)
-
-            elif kind == "account_async":
-                # Fire-and-forget account refresh after a fill
-                state = self._query_account_state()
-                if state:
-                    balances, ts = state
-                    self._loop.call_soon_threadsafe(
-                        self._deferred_account_state, balances, ts
-                    )
-
+                result = self._query_account_state()
+            elif kind == "positions":
+                result = self._take_positions()
             elif kind == "modify_sltp":
-                _, ticket, sl, tp, fut = item
-                result = self._send_sltp(ticket, sl, tp)
-                self._loop.call_soon_threadsafe(_resolve_future, fut, result, None)
+                result = self._send_sltp(*item[1:4])
+        except Exception as exc:
+            error = exc
+        self._loop.call_soon_threadsafe(_resolve_future, fut, result, error)
 
-    def _send_order(self, command: SubmitOrder, mt5_close_ticket: int | None) -> tuple:
-        """
-        Build and send an MT5 order.  Returns:
-        (retcode, order_ticket, deal_ticket, fill_price, fill_volume, mt5_pos_ticket, err_msg)
+    # -- Position watch -------------------------------------------------------
 
-        mt5_close_ticket is resolved on the event-loop thread before this is called.
-        """
+    def _own_positions(self) -> dict[int, Any] | None:
+        """This bot's open positions by ticket, or None if MT5 could not be read."""
+        positions = mt5.positions_get()
+        if positions is None:
+            if time.monotonic() >= self._next_reconnect:
+                self._next_reconnect = time.monotonic() + 10.0
+                self._log.warning(f"MT5 not readable ({mt5.last_error()}) — reconnecting")
+                mt5.initialize(**self._init_kwargs())
+            return None
+        return {
+            p.ticket: p
+            for p in positions
+            if p.magic == self._config.magic and p.symbol in self._config.symbols
+        }
+
+    def _new_closing_deals(self, ticket: int) -> list[Any]:
+        """Closing deals of a position that have not been reported yet, oldest first."""
+        deals = mt5.history_deals_get(position=ticket) or ()
+        new = [
+            d for d in deals
+            if d.entry != mt5.DEAL_ENTRY_IN and d.ticket not in self._reported_deals
+        ]
+        return sorted(new, key=lambda d: d.time_msc)
+
+    def _take_positions(self) -> list[Any]:
+        """Startup: adopt the bot's open positions as the starting point."""
+        own = None
+        for _ in range(5):
+            own = self._own_positions()
+            if own is not None:
+                break
+            time.sleep(1.0)
+        if own is None:
+            raise RuntimeError(f"Cannot read open positions from MT5: {mt5.last_error()}")
+        for ticket in own:
+            self._reported_deals.update(d.ticket for d in self._new_closing_deals(ticket))
+        self._known = {ticket: p.volume for ticket, p in own.items()}
+
+        others = [p for p in mt5.positions_get() or () if p.ticket not in own]
+        if others:
+            self._log.warning(
+                f"Ignoring {len(others)} open position(s) this bot did not open "
+                f"(magic number is not {self._config.magic})"
+            )
+        self._publish_states(own)
+        return list(own.values())
+
+    def _publish_states(self, own: dict[int, Any]) -> None:
+        states = {
+            ticket: {"sl": p.sl or None, "tp": p.tp or None, "profit": round(p.profit + p.swap, 2)}
+            for ticket, p in own.items()
+        }
+        if states:
+            self._loop.call_soon_threadsafe(self._publish_position_states, states)
+
+        if time.monotonic() >= self._next_account_check:
+            account = self._account_day()
+            if account is not None:
+                self._next_account_check = time.monotonic() + 10.0
+                self._loop.call_soon_threadsafe(write_state, self._cache, ACCOUNT_KEY, account)
+
+    def _account_day(self) -> dict | None:
+        """Equity, and the result since broker midnight including open trades."""
+        info = mt5.account_info()
+        now = int(utc_to_broker(time.time()))
+        deals = mt5.history_deals_get(now // 86400 * 86400, now + 86400)
+        if info is None or deals is None:
+            return None
+        trades = [d for d in deals if d.type in (mt5.DEAL_TYPE_BUY, mt5.DEAL_TYPE_SELL)]
+        closed_today = sum(d.profit + d.swap + d.commission for d in trades)
+        start_balance = info.balance - closed_today
+        return {"equity": info.equity, "day_pnl": round(info.equity - start_balance, 2)}
+
+    def _watch_positions(self) -> None:
+        own = self._own_positions()
+        if own is None:
+            return
+        if self._known is None:
+            # Nothing adopted yet: _take_positions runs during startup reconciliation.
+            # Without reconciliation, positions from before the start stay unmanaged.
+            self._take_positions()
+            return
+
+        for ticket, volume in list(self._known.items()):
+            now = own[ticket].volume if ticket in own else 0.0
+            if now >= volume - 1e-9:
+                continue
+            # Trust only real closing deals: right after a reconnect MT5 can return
+            # an empty list, and history can lag. Look again on the next poll.
+            for deal in self._new_closing_deals(ticket):
+                self._reported_deals.add(deal.ticket)
+                volume -= deal.volume
+                self._loop.call_soon_threadsafe(self._report_external_close, deal)
+            self._set_known(ticket, volume)
+
+        for ticket, p in own.items():
+            if ticket not in self._known:
+                self._known[ticket] = p.volume
+                self._loop.call_soon_threadsafe(self._report_late_position, p)
+
+        self._publish_states(own)
+
+    def _set_known(self, ticket: int, volume: float) -> None:
+        if volume > 1e-9:
+            self._known[ticket] = volume
+        else:
+            self._known.pop(ticket, None)
+
+    # -- Orders ---------------------------------------------------------------
+
+    def _send_order(self, command: SubmitOrder, close_ticket: int | None) -> OrderResult:
         order = command.order
         symbol = order.instrument_id.symbol.value
+        is_buy = order.side == OrderSide.BUY
 
-        # Determine MT5 order type
-        if order.side == OrderSide.BUY:
-            tick = mt5.symbol_info_tick(symbol)
-            price = tick.ask if tick else 0.0
-            mt5_order_type = mt5.ORDER_TYPE_BUY
-        else:
-            tick = mt5.symbol_info_tick(symbol)
-            price = tick.bid if tick else 0.0
-            mt5_order_type = mt5.ORDER_TYPE_SELL
+        if self._known is None:
+            self._take_positions()
 
-        volume = float(order.quantity)
-
-        sl: float | None = None
-        tp: float | None = None
-        if order.tags:
-            for tag in order.tags:
-                if tag.startswith("SL:"):
-                    sl = float(tag[3:])
-                elif tag.startswith("TP:"):
-                    tp = float(tag[3:])
+        tick = mt5.symbol_info_tick(symbol)
+        if tick is None:
+            return OrderResult(error=f"no price for {symbol}: {mt5.last_error()}")
 
         request: dict[str, Any] = {
             "action": mt5.TRADE_ACTION_DEAL,
             "symbol": symbol,
-            "volume": volume,
-            "type": mt5_order_type,
-            "price": price,
+            "volume": float(order.quantity),
+            "type": mt5.ORDER_TYPE_BUY if is_buy else mt5.ORDER_TYPE_SELL,
+            "price": tick.ask if is_buy else tick.bid,
             "deviation": 50,  # 50 points = 0.50 USD; prevents timeout on small price moves
+            "magic": self._config.magic,
             "comment": str(order.client_order_id)[:31],  # MT5 comment max 31 chars
             "type_time": mt5.ORDER_TIME_GTC,
             "type_filling": mt5.ORDER_FILLING_IOC,
         }
-        if sl is not None:
-            request["sl"] = round(sl, 5)
-        if tp is not None:
-            request["tp"] = round(tp, 5)
+        for tag in order.tags or ():
+            if tag.startswith("SL:"):
+                request["sl"] = round(float(tag[3:]), 5)
+            elif tag.startswith("TP:"):
+                request["tp"] = round(float(tag[3:]), 5)
+        if close_ticket is not None:
+            request["position"] = close_ticket  # hedging: close exactly this position
 
-        # For closing a specific position in hedging mode (ticket resolved on event-loop)
-        if mt5_close_ticket is not None:
-            request["position"] = mt5_close_ticket
+        reply = mt5.order_send(request)
+        if reply is None:
+            retcode, error = None, f"order_send returned None: {mt5.last_error()}"
+        else:
+            retcode, error = reply.retcode, f"MT5 retcode {reply.retcode}: {reply.comment}"
+        executed = retcode in (mt5.TRADE_RETCODE_DONE, mt5.TRADE_RETCODE_DONE_PARTIAL)
+        unclear = retcode is None or retcode in _UNCLEAR_RETCODES
 
-        result = mt5.order_send(request)
-        if result is None:
-            err = mt5.last_error()
-            return (0, 0, 0, 0.0, 0.0, 0, f"order_send returned None: {err}")
+        if executed and reply.deal and reply.price > 0 and reply.volume > 0:
+            fills = [Fill(reply.deal, reply.price, reply.volume)]
+            if close_ticket is None:
+                # On a hedging account the position ticket is the opening order's ticket.
+                self._known[reply.order] = reply.volume
+                return OrderResult(fills, reply.order, reply.order)
+            self._reported_deals.add(reply.deal)
+            self._set_known(close_ticket, self._known.get(close_ticket, 0.0) - reply.volume)
+            return OrderResult(fills, reply.order, close_ticket)
 
-        if result.retcode == mt5.TRADE_RETCODE_DONE:
-            # For retail hedging, new position ticket = order ticket
-            mt5_pos_ticket = result.order
-            return (
-                result.retcode,
-                result.order,
-                result.deal,
-                result.price,
-                result.volume,
-                mt5_pos_ticket,
-                result.comment,
-            )
+        maybe_filled = unclear or executed
+        if maybe_filled:
+            self._log.warning(f"{order.client_order_id}: {error} — checking the account")
+        elif close_ticket is None or mt5.positions_get(ticket=close_ticket):
+            return OrderResult(error=error)
+        # A refused close of a position that is gone was closed by someone else,
+        # usually the broker's own stop, so look for that closing deal as well.
+        deadline = time.monotonic() + (_CONFIRM_SECS if maybe_filled else 1.0)
+        while True:
+            if close_ticket is None:
+                found = self._find_new_position(symbol, is_buy)
+            else:
+                found = self._find_close(close_ticket)
+            if found is not None:
+                return found
+            if time.monotonic() >= deadline:
+                return OrderResult(error=error)
+            time.sleep(0.2)
 
-        # A close can be rejected (e.g. retcode 10013) when the position was
-        # already closed at the venue by a broker-side SL/TP that fired first.
-        # If the position is genuinely gone, synthesize the close from its real
-        # closing deal so the cache stays in sync instead of orphaning it.
-        if mt5_close_ticket is not None:
-            synthesized = self._synthesize_external_close(mt5_close_ticket)
-            if synthesized is not None:
-                self._log.warning(
-                    f"Close for position {mt5_close_ticket} returned retcode "
-                    f"{result.retcode} ({result.comment}); position already closed "
-                    f"at venue — synthesizing close fill from its OUT deal"
-                )
-                return synthesized
+    def _find_new_position(self, symbol: str, is_buy: bool) -> OrderResult | None:
+        """The position opened by the order just sent. Orders are sent one at a time,
+        so an unknown position of ours on this side can only be that one."""
+        side = mt5.POSITION_TYPE_BUY if is_buy else mt5.POSITION_TYPE_SELL
+        for ticket, p in (self._own_positions() or {}).items():
+            if ticket not in self._known and p.symbol == symbol and p.type == side:
+                self._known[ticket] = p.volume
+                return OrderResult([Fill(ticket, p.price_open, p.volume)], ticket, ticket)
+        return None
 
-        return (result.retcode, 0, 0, 0.0, 0.0, 0, result.comment)
+    def _find_close(self, ticket: int) -> OrderResult | None:
+        deals = self._new_closing_deals(ticket)
+        if not deals:
+            return None
+        self._reported_deals.update(d.ticket for d in deals)
+        volume = sum(d.volume for d in deals)
+        self._set_known(ticket, self._known.get(ticket, 0.0) - volume)
+        return OrderResult(
+            [Fill(d.ticket, d.price, d.volume) for d in deals], deals[-1].order or ticket, ticket
+        )
 
     def _send_sltp(self, position_ticket: int, sl: float | None, tp: float | None) -> tuple:
         """
@@ -491,62 +741,21 @@ class MT5ExecutionClient(LiveExecutionClient):
         positions = mt5.positions_get(ticket=position_ticket)
         if not positions:
             return (False, -1, f"position {position_ticket} not found")
-        symbol = positions[0].symbol
-
+        pos = positions[0]
         request: dict[str, Any] = {
             "action": mt5.TRADE_ACTION_SLTP,
-            "symbol": symbol,
+            "symbol": pos.symbol,
             "position": position_ticket,
+            # A level left out of the request would be removed, so always send both.
+            "sl": round(sl, 5) if sl is not None else pos.sl,
+            "tp": round(tp, 5) if tp is not None else pos.tp,
         }
-        if sl is not None:
-            request["sl"] = round(sl, 5)
-        if tp is not None:
-            request["tp"] = round(tp, 5)
 
         result = mt5.order_send(request)
         if result is None:
             return (False, -1, f"order_send(SLTP) returned None: {mt5.last_error()}")
-        return (result.retcode == mt5.TRADE_RETCODE_DONE, result.retcode, result.comment)
-
-    def _synthesize_external_close(self, close_ticket: int) -> tuple | None:
-        """
-        Resolve a rejected close when the position has already been closed at the
-        venue (typically a broker-side SL/TP that fired before our order).
-
-        Returns a result tuple shaped like a successful _send_order so the caller
-        emits a normal fill and flattens the cached position, or None if the
-        position still exists (a genuine rejection) or cannot be confirmed closed.
-        """
-        still_open = mt5.positions_get(ticket=close_ticket)
-        if still_open is None:
-            return None  # query error — do not assume the position is gone
-        if len(still_open) > 0:
-            return None  # genuinely still open — a real rejection
-
-        # Position is gone — find its closing (DEAL_ENTRY_OUT) deal. Usually
-        # already in history; retry briefly in case we raced the broker.
-        out_deal = None
-        for _ in range(5):
-            deals = mt5.history_deals_get(position=close_ticket)
-            if deals:
-                outs = [d for d in deals if d.entry == mt5.DEAL_ENTRY_OUT]
-                if outs:
-                    out_deal = max(outs, key=lambda d: d.time_msc)
-                    break
-            time.sleep(0.2)
-
-        if out_deal is None:
-            return None  # cannot confirm the close — fall back to rejection
-
-        return (
-            mt5.TRADE_RETCODE_DONE,
-            out_deal.order or close_ticket,  # venue_order_id
-            out_deal.ticket,                 # trade_id (unique deal id)
-            out_deal.price,
-            out_deal.volume,
-            close_ticket,                    # venue_position_id == cached position id
-            f"position {close_ticket} already closed at venue; synthesized close",
-        )
+        done = result.retcode in (mt5.TRADE_RETCODE_DONE, mt5.TRADE_RETCODE_NO_CHANGES)
+        return (done, result.retcode, result.comment)
 
     def _query_account_state(self) -> tuple | None:
         info = mt5.account_info()
