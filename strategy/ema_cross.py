@@ -195,6 +195,21 @@ class EMACross(Strategy):
             self._fast_prev[iid] = fast.value
             self._slow_prev[iid] = slow.value
         self._warmup_done[iid] = True
+        sym = iid.symbol.value
+        atr_val = self._atrs[iid].value if self._atrs[iid].initialized else 0.0
+        if _MONITOR and fast.initialized and slow.initialized:
+            _mon.update_symbol_signal(sym, {
+                "fast_ema": fast.value,
+                "slow_ema": slow.value,
+                "atr": atr_val,
+                "trend": "BULL" if fast.value > slow.value else "BEAR",
+                "warmup_done": True,
+            })
+            _mon.push_activity(
+                "WARMUP",
+                f"Warmup ready ({sym}) · Fast EMA {fast.value:.2f} vs Slow {slow.value:.2f} · ATR {atr_val:.2f}",
+                symbol=sym,
+            )
         self._log.info(
             f"Warmup done {iid} -- fast={fast.value:.2f}"
             f"  slow={slow.value:.2f}  atr={self._atrs[iid].value:.2f}"
@@ -226,6 +241,22 @@ class EMACross(Strategy):
         slow_val = slow.value
         fast_prev = self._fast_prev[iid]
         slow_prev = self._slow_prev[iid]
+        sym = iid.symbol.value
+        atr_val = self._atrs[iid].value if self._atrs[iid].initialized else 0.0
+
+        if _MONITOR:
+            _mon.update_symbol_signal(sym, {
+                "fast_ema": fast_val,
+                "slow_ema": slow_val,
+                "atr": atr_val,
+                "trend": "BULL" if fast_val > slow_val else "BEAR",
+                "warmup_done": True,
+                "last_bar_close": float(bar.close),
+            })
+            # Per-bar events are intentionally NOT pushed to the activity feed:
+            # with 6 instruments on M15 they flood the maxlen ring buffer and evict
+            # the TRADE/SIGNAL/TRAIL events the feed exists to show. The live scanner
+            # still gets fresh indicators via update_symbol_signal above.
 
         self._log.info(
             f"BAR {iid} close={bar.close}"
@@ -307,6 +338,11 @@ class EMACross(Strategy):
                     self._pos_sl[pid] = entry
                     if _MONITOR:
                         _mon.update_pos_sltp(str(pid), entry, tp if tp < 1e17 else None)
+                        _mon.push_activity(
+                            "TRAIL",
+                            f"SL moved to Breakeven on {iid.symbol.value} (#{pid}) @ {entry:.2f}",
+                            symbol=iid.symbol.value,
+                        )
                     self._log.info(
                         f"SL → BREAKEVEN {pid}"
                         f"  entry={entry:.2f}  profit={profit:.2f}"
@@ -319,6 +355,11 @@ class EMACross(Strategy):
                     self._pos_sl[pid] = trail
                     if _MONITOR:
                         _mon.update_pos_sltp(str(pid), trail, tp if tp < 1e17 else None)
+                        _mon.push_activity(
+                            "TRAIL",
+                            f"Trailing SL raised on {iid.symbol.value} (#{pid}) → {trail:.2f}",
+                            symbol=iid.symbol.value,
+                        )
                     self._log.info(
                         f"SL TRAIL {pid}  sl={trail:.2f}  close={close:.2f}"
                     )
@@ -370,6 +411,12 @@ class EMACross(Strategy):
             tags=tags or None,
         )
         self.submit_order(order)
+        if _MONITOR:
+            _mon.push_activity(
+                "SIGNAL",
+                f"Submitted BUY {iid.symbol.value} ({self._trade_sizes[iid]} lots) @ {bar.close} · SL {sl_approx:.{prec}f} · TP {tp_approx:.{prec}f}",
+                symbol=iid.symbol.value,
+            )
         self._log.info(
             f"LONG  {iid}  bar={bar.close}"
             f"  fast={self._fast_emas[iid].value:.2f}"

@@ -196,6 +196,18 @@ def _launch_dashboard(python: str) -> subprocess.Popen:
 
 
 def main() -> None:
+    # The subprocesses (Nautilus node, dashboard) emit UTF-8 output including
+    # box-drawing / braille chars (e.g. '⠀') that the Windows console's
+    # cp932 codec cannot encode. Without this, the _stream threads die on the
+    # first such char, after which bot output stops relaying and the node-PID
+    # check never runs. errors="replace" keeps the console alive, substituting
+    # unencodable chars instead of raising. (Supersedes the per-char em-dash fix.)
+    for _stream_io in (sys.stdout, sys.stderr):
+        try:
+            _stream_io.reconfigure(errors="replace")
+        except (AttributeError, ValueError):
+            pass
+
     enable_short = "--short" in sys.argv
 
     required = [BOT_SCRIPT, DASH_SCRIPT] + ([SHORT_SCRIPT] if enable_short else [])
