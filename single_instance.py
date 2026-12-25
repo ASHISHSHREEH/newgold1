@@ -2,7 +2,7 @@
 
 import socket
 
-_BASE_PORT = 40_000
+_BASE_PORT = 20_000  # below the range Windows hands out to other programs
 _held: list[socket.socket] = []
 
 
