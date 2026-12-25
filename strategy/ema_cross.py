@@ -24,9 +24,10 @@ from nautilus_trader.indicators.averages import ExponentialMovingAverage
 from nautilus_trader.indicators.volatility import AverageTrueRange
 from nautilus_trader.model.data import Bar, BarType
 from nautilus_trader.model.enums import OrderSide
-from nautilus_trader.model.events import PositionClosed, PositionOpened
+from nautilus_trader.model.events import OrderDenied, OrderRejected, PositionClosed, PositionOpened
 from nautilus_trader.model.identifiers import InstrumentId, PositionId
 from nautilus_trader.model.objects import Quantity
+from nautilus_trader.model.position import Position
 from nautilus_trader.trading.config import StrategyConfig
 from nautilus_trader.trading.strategy import Strategy
 
@@ -58,6 +59,10 @@ class EMACrossConfig(StrategyConfig, frozen=True):
     breakeven_r: float = 1.0
     # After breakeven, trail SL at (close - initial_risk) whenever that is higher
     trail_sl: bool = True
+    # A refused close is retried after this many seconds; the wait doubles on each
+    # further refusal, up to close_retry_max_secs.
+    close_retry_secs: float = 5.0
+    close_retry_max_secs: float = 300.0
 
 
 class EMACross(Strategy):
@@ -86,9 +91,11 @@ class EMACross(Strategy):
         # (captured for future ML training, written to the trades DB on close).
         self._pos_mfe: dict[PositionId, float] = {}
         self._pos_mae: dict[PositionId, float] = {}
-        # Positions for which close has been submitted but fill not yet confirmed.
-        # Prevents double-close within the same bar and across bars while pending.
+        # Positions the strategy has decided to close, from the first close order
+        # until the position is confirmed closed. Prevents double-closes; a refused
+        # close stays in here while its retry timer runs.
         self._pending_close: set[PositionId] = set()
+        self._close_refusals: dict[PositionId, int] = {}
 
         for iid in self._instrument_ids:
             self._fast_emas[iid] = ExponentialMovingAverage(self.config.fast_ema_period)
@@ -128,7 +135,22 @@ class EMACross(Strategy):
                 callback=_make_cb(),
             )
 
+    def on_market_exit(self) -> None:
+        # Only runs with manage_stop=True: Nautilus closes every position itself and
+        # re-sends any refused close before it lets the strategy stop.
+        for pos in self.cache.positions_open(strategy_id=self.id):
+            self._cancel_close_retry(pos.id)
+            if pos.id not in self._pending_close:
+                self._mark_closing(pos.id, "SHUTDOWN")
+
     def on_stop(self) -> None:
+        if self.config.manage_stop:
+            for pos in self.cache.positions_open(strategy_id=self.id):
+                self._log.error(
+                    f"STILL OPEN AT SHUTDOWN {pos.id} ({pos.instrument_id}) -- "
+                    f"close it in MT5; the bot will not manage it after a restart"
+                )
+            return
         for iid in self._instrument_ids:
             self._close_all(iid, "SHUTDOWN")
             self.cancel_all_orders(iid)
@@ -177,12 +199,75 @@ class EMACross(Strategy):
     def on_position_closed(self, event: PositionClosed) -> None:
         pid = event.position_id
         self._pending_close.discard(pid)
+        self._close_refusals.pop(pid, None)
+        self._cancel_close_retry(pid)
         self._pos_entry.pop(pid, None)
         self._pos_sl.pop(pid, None)
         self._pos_tp.pop(pid, None)
         self._pos_risk.pop(pid, None)
         self._pos_mfe.pop(pid, None)
         self._pos_mae.pop(pid, None)
+
+    # -------------------------------------------------------------------------
+    # Refused closes — retry until the position is really closed
+    # -------------------------------------------------------------------------
+
+    def on_order_rejected(self, event: OrderRejected) -> None:
+        self._on_order_refused(event)
+
+    def on_order_denied(self, event: OrderDenied) -> None:
+        self._on_order_refused(event)
+
+    def _on_order_refused(self, event: OrderRejected | OrderDenied) -> None:
+        # Only closing orders are submitted against an existing position ID.
+        pid = self.cache.position_id(event.client_order_id)
+        if pid is None or pid not in self._pending_close:
+            return
+        if self.is_exiting():
+            return  # the market exit re-sends refused closes itself
+
+        refusals = self._close_refusals.get(pid, 0) + 1
+        self._close_refusals[pid] = refusals
+        delay = min(
+            self.config.close_retry_secs * 2 ** min(refusals - 1, 30),
+            self.config.close_retry_max_secs,
+        )
+        self.clock.set_time_alert(
+            name=self._close_retry_name(pid),
+            alert_time=self.clock.utc_now() + timedelta(seconds=delay),
+            callback=lambda _event: self._retry_close(pid),
+            override=True,
+        )
+        msg = f"Close refused for {event.instrument_id.symbol.value} (#{pid}): {event.reason}"
+        self._log.error(f"{msg} -- refusal {refusals}, retrying in {delay:.0f}s")
+        if _MONITOR:
+            _mon.push_activity(
+                "TRADE",
+                f"{msg} · retrying in {delay:.0f}s",
+                symbol=event.instrument_id.symbol.value,
+                level="ERROR",
+            )
+
+    def _retry_close(self, pid: PositionId) -> None:
+        if self.is_exiting():
+            return
+        pos = self.cache.position(pid)
+        if pos is None or pos.is_closed:
+            return
+        self._log.info(f"RETRY CLOSE {pid}")
+        self.close_position(pos)
+
+    @staticmethod
+    def _close_retry_name(pid: PositionId) -> str:
+        return f"CLOSE_RETRY:{pid}"
+
+    def _cancel_close_retry(self, pid: PositionId) -> bool:
+        """Cancel a waiting retry; returns whether there was one."""
+        name = self._close_retry_name(pid)
+        if name not in self.clock.timer_names:
+            return False
+        self.clock.cancel_timer(name)
+        return True
 
     # -------------------------------------------------------------------------
     # Warmup callback
@@ -275,15 +360,15 @@ class EMACross(Strategy):
     # Helpers
     # -------------------------------------------------------------------------
 
-    def _clear_pos(self, pid: PositionId, reason: str = "CLOSED") -> None:
-        """Mark a position as pending-close and remove it from all tracking dicts."""
+    def _mark_closing(self, pid: PositionId, reason: str) -> None:
         self._pending_close.add(pid)
-        self._pos_entry.pop(pid, None)
-        self._pos_sl.pop(pid, None)
-        self._pos_tp.pop(pid, None)
-        self._pos_risk.pop(pid, None)
         if _MONITOR:
             _mon.record_close_reason(str(pid), reason)
+
+    def _submit_close(self, pos: Position, reason: str) -> None:
+        """Close a position; if the close is refused it is retried until it works."""
+        self._mark_closing(pos.id, reason)
+        self.close_position(pos)
 
     # -------------------------------------------------------------------------
     # Trailing-stop / SL-TP manager (called every bar)
@@ -319,15 +404,13 @@ class EMACross(Strategy):
 
             # ── TP hit ──────────────────────────────────────────────────────
             if high >= tp:
-                self._clear_pos(pid, "TP")
-                self.close_position(pos)
+                self._submit_close(pos, "TP")
                 self._log.info(f"TP HIT {pid}  tp={tp:.2f}  high={high:.2f}")
                 continue
 
             # ── SL hit ──────────────────────────────────────────────────────
             if low <= sl:
-                self._clear_pos(pid, "SL")
-                self.close_position(pos)
+                self._submit_close(pos, "SL")
                 self._log.info(f"SL HIT {pid}  sl={sl:.2f}  low={low:.2f}")
                 continue
 
@@ -429,10 +512,10 @@ class EMACross(Strategy):
 
     def _close_all(self, iid: InstrumentId, reason: str = "EMA") -> None:
         for pos in self.cache.positions_open(instrument_id=iid, strategy_id=self.id):
-            if pos.id in self._pending_close:
+            # Skip a close that is in flight, but bring a waiting retry forward.
+            if pos.id in self._pending_close and not self._cancel_close_retry(pos.id):
                 continue
-            self._clear_pos(pos.id, reason)
-            self.close_position(pos)
+            self._submit_close(pos, reason)
             self._log.info(
                 f"CLOSE {iid}  pos={pos.id}"
                 f"  fast={self._fast_emas[iid].value:.2f}"

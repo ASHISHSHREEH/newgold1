@@ -8,15 +8,21 @@ Reads:
 Run:
   .venv\\Scripts\\python dashboard.py          (opens on http://127.0.0.1:5000)
   PORT=8080 .venv\\Scripts\\python dashboard.py
+
+Closing trades, changing SL/TP and restarting the bot need a password. Set
+DASHBOARD_PASSWORD=... in .env (or the environment); without it they are refused.
 """
 from __future__ import annotations
 
 import csv
+import functools
+import hmac
 import io
 import json
 import logging
 import math
 import os
+import secrets
 import socket
 import sqlite3
 import threading
@@ -43,6 +49,7 @@ from flask import (
     redirect,
     render_template_string,
     request,
+    session,
     url_for,
 )
 
@@ -52,8 +59,22 @@ STATE_PATH = _BASE / "data" / "live_state.json"
 FLAG_PATH  = _BASE / "data" / "restart_request.flag"
 PID_PATH   = _BASE / "data" / "bot.pid"
 
-# Set RESTART_PASSWORD in the environment. If it is unset, /restart is refused.
-RESTART_PASSWORD = os.environ.get("RESTART_PASSWORD", "")
+
+def _load_password() -> str:
+    """DASHBOARD_PASSWORD from the environment, else from .env. Empty if unset."""
+    if os.environ.get("DASHBOARD_PASSWORD"):
+        return os.environ["DASHBOARD_PASSWORD"]
+    env_file = _BASE / ".env"
+    if env_file.exists():
+        for line in env_file.read_text(encoding="utf-8").splitlines():
+            key, _, value = line.partition("=")
+            if key.strip() == "DASHBOARD_PASSWORD":
+                return value.strip()
+    return ""
+
+
+# No default on purpose: without a password every trade action is refused.
+DASHBOARD_PASSWORD = _load_password()
 
 # TradingView symbol mapping + friendly display names + price decimal precision
 TV_MAP = {
@@ -93,8 +114,48 @@ PRICE_DECIMALS = {
 }
 
 app = Flask(__name__)
+app.secret_key = secrets.token_bytes(32)  # new on each start, so a restart logs everyone out
+app.config.update(
+    SESSION_COOKIE_SAMESITE="Strict",  # other websites cannot send trade actions
+    PERMANENT_SESSION_LIFETIME=timedelta(hours=12),
+)
 # Suppress routine 200 OK polling logs so watchdog console stays clean
 logging.getLogger("werkzeug").setLevel(logging.WARNING)
+
+
+# ── Login for trade actions ───────────────────────────────────────────────────
+
+_MAX_LOGIN_FAILURES = 5
+_LOGIN_LOCK_SECS = 60.0
+_login_lock = threading.Lock()
+_login_failures: dict[str, tuple[int, float]] = {}  # client IP → (failures, last failure time)
+
+
+def _check_password(pwd: str) -> str | None:
+    """Return None if the password is right, otherwise the error to show."""
+    if not DASHBOARD_PASSWORD:
+        return "Trade actions are off: set DASHBOARD_PASSWORD in .env and restart the dashboard"
+    ip = request.remote_addr or ""
+    with _login_lock:
+        failures, last = _login_failures.get(ip, (0, 0.0))
+        if time.monotonic() - last >= _LOGIN_LOCK_SECS:
+            failures = 0
+        if failures >= _MAX_LOGIN_FAILURES:
+            return "Too many wrong passwords. Wait a minute and try again"
+        if hmac.compare_digest(pwd.encode(), DASHBOARD_PASSWORD.encode()):
+            _login_failures.pop(ip, None)
+            return None
+        _login_failures[ip] = (failures + 1, time.monotonic())
+        return "Wrong password"
+
+
+def _login_required(view):
+    @functools.wraps(view)
+    def wrapper(*args, **kwargs):
+        if not session.get("logged_in"):
+            return jsonify({"ok": False, "login_required": True, "error": "Login required"}), 401
+        return view(*args, **kwargs)
+    return wrapper
 
 
 # ── DB helpers ────────────────────────────────────────────────────────────────
@@ -353,7 +414,8 @@ def _sync_mt5_closed_trades(force: bool = False) -> None:
                     cur_close  = ex.get("close_time")
                     if cur_close is None or cur_profit is None or abs(float(cur_profit) - net_profit) > 0.05:
                         final_reason = mt5_reason
-                        if mt5_reason == "EMA" and ex.get("exit_reason") in ("TP", "SL", "EMA"):
+                        # "EMA" is only a guess here, so keep any reason the bot recorded.
+                        if mt5_reason == "EMA" and ex.get("exit_reason"):
                             final_reason = ex["exit_reason"]
                         _, true_rr = _calc_trade_risk_and_rr({
                             "entry_price": ex.get("entry_price") or entry_px,
@@ -1477,7 +1539,19 @@ def export_trades_csv():
     )
 
 
+@app.route("/api/login", methods=["POST"])
+def api_login():
+    body = request.get_json(silent=True) or {}
+    error = _check_password(str(body.get("password") or ""))
+    if error:
+        return jsonify({"ok": False, "error": error}), 403
+    session["logged_in"] = True
+    session.permanent = True
+    return jsonify({"ok": True})
+
+
 @app.route("/api/position/modify", methods=["POST"])
+@_login_required
 def api_position_modify():
     """Modify Stop Loss (SL) and/or Take Profit (TP) on an open MT5 position."""
     if not _HAS_MT5:
@@ -1546,6 +1620,7 @@ def api_position_modify():
 
 
 @app.route("/api/position/close", methods=["POST"])
+@_login_required
 def api_position_close():
     """Close an open MT5 position (full or partial volume) at market."""
     if not _HAS_MT5:
@@ -1613,6 +1688,7 @@ def api_position_close():
 
 
 @app.route("/api/position/close_all", methods=["POST"])
+@_login_required
 def api_position_close_all():
     """Close all open MT5 positions (or filtered by WINNERS / LOSERS)."""
     if not _HAS_MT5:
@@ -1671,7 +1747,7 @@ def api_position_close_all():
 @app.route("/restart", methods=["POST"])
 def restart():
     pwd = request.form.get("pwd") or request.form.get("password") or ""
-    if not RESTART_PASSWORD or pwd != RESTART_PASSWORD:
+    if _check_password(pwd):
         return redirect(url_for("index", restart_status="bad_pwd"))
     FLAG_PATH.parent.mkdir(parents=True, exist_ok=True)
     FLAG_PATH.touch()
@@ -2580,7 +2656,7 @@ details.more-stats summary {
     </div>
     <form method="POST" action="/restart">
       <input type="password" name="pwd" id="restartPwdInput" class="filter-input"
-             placeholder="Enter restart password..." style="width:100%;margin-bottom:14px;padding:10px 14px" required>
+             placeholder="Enter dashboard password..." style="width:100%;margin-bottom:14px;padding:10px 14px" required>
       <div style="display:flex;justify-content:flex-end;gap:8px">
         <button type="button" class="btn" onclick="closeRestartModal()">Cancel</button>
         <button type="submit" class="btn btn-restart">Confirm Restart</button>
@@ -2643,6 +2719,25 @@ details.more-stats summary {
   </div>
 </div>
 
+<!-- ══ LOGIN MODAL (after the trade modals, so it opens on top of them) ═════ -->
+<div class="modal-backdrop" id="loginModal" onclick="if(event.target===this)closeLoginModal()">
+  <div class="modal-card">
+    <div style="font-size:18px;font-weight:800;margin-bottom:6px">🔐 Log in to trade</div>
+    <div class="muted" style="font-size:13.5px;margin-bottom:16px">
+      Closing trades and changing SL/TP need the dashboard password. You stay logged in for 12 hours.
+    </div>
+    <form onsubmit="submitLogin(event)">
+      <input type="password" id="loginPwdInput" class="filter-input" autocomplete="current-password"
+             placeholder="Enter dashboard password..." style="width:100%;margin-bottom:10px;padding:10px 14px" required>
+      <div id="loginErr" class="red" style="font-size:12.5px;font-weight:700;margin-bottom:10px;display:none"></div>
+      <div style="display:flex;justify-content:flex-end;gap:8px">
+        <button type="button" class="btn" onclick="closeLoginModal()">Cancel</button>
+        <button type="submit" class="btn btn-restart">Log in</button>
+      </div>
+    </form>
+  </div>
+</div>
+
 <!-- ══ Toast Notification ══════════════════════════════════════════════════ -->
 <div class="dash-toast" id="dashToast"></div>
 
@@ -2656,7 +2751,7 @@ details.more-stats summary {
   </div>
   {% elif restart_status == 'bad_pwd' %}
   <div class="toast-banner toast-err" id="toastBanner">
-    <span>❌ Incorrect restart password. Bot was not restarted.</span>
+    <span>❌ Password not accepted, or DASHBOARD_PASSWORD is not set. Bot was not restarted.</span>
     <button type="button" class="btn" onclick="this.parentElement.remove()" style="padding:4px 10px">✕</button>
   </div>
   {% endif %}
@@ -4360,6 +4455,48 @@ function showToast(msg, isError = false) {
   toastTimer = setTimeout(() => el.classList.remove('show'), 3800);
 }
 
+// ── Login: trade actions ask for the password once, then continue ─────────
+let loginWaiter = null;
+
+function postJson(url, body) {
+  return fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  }).then(r => r.json());
+}
+
+function postTrade(url, body) {
+  return postJson(url, body).then(res => {
+    if (!res.login_required) return res;
+    return askLogin().then(ok => ok ? postTrade(url, body) : { ok: false, error: 'Login cancelled' });
+  });
+}
+
+function askLogin() {
+  closeLoginModal();  // a newer action replaces one still waiting for the password
+  document.getElementById('loginPwdInput').value = '';
+  document.getElementById('loginErr').style.display = 'none';
+  document.getElementById('loginModal').classList.add('open');
+  setTimeout(() => document.getElementById('loginPwdInput').focus(), 50);
+  return new Promise(resolve => { loginWaiter = resolve; });
+}
+
+function closeLoginModal(loggedIn = false) {
+  document.getElementById('loginModal')?.classList.remove('open');
+  if (loginWaiter) loginWaiter(loggedIn);
+  loginWaiter = null;
+}
+
+function submitLogin(e) {
+  e.preventDefault();
+  const errEl = document.getElementById('loginErr');
+  const showErr = msg => { errEl.textContent = msg; errEl.style.display = 'block'; };
+  postJson('/api/login', { password: document.getElementById('loginPwdInput').value })
+    .then(res => res.ok ? closeLoginModal(true) : showErr(res.error || 'Login failed'))
+    .catch(err => showErr(String(err)));
+}
+
 function openEditTradeModal(ticket, sym, dir, entryPx, curPx, slVal, tpVal, dec) {
   document.getElementById('editTicket').value = ticket;
   document.getElementById('editEntryPrice').value = entryPx;
@@ -4388,16 +4525,11 @@ function submitEditTrade() {
   const btn    = document.getElementById('editSaveBtn');
   const errEl  = document.getElementById('editModalErr');
   if (btn) btn.textContent = '⏳ Saving...';
-  fetch('/api/position/modify', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
+  postTrade('/api/position/modify', {
       ticket,
       sl: slRaw === '' ? 0 : Number(slRaw),
       tp: tpRaw === '' ? 0 : Number(tpRaw),
-    }),
-  })
-    .then(r => r.json())
+    })
     .then(res => {
       if (btn) btn.textContent = '💾 Save SL / TP';
       if (!res.ok) {
@@ -4422,16 +4554,11 @@ function submitEditTrade() {
 }
 
 function quickBreakEven(ticket, sym, entryPx, tpVal) {
-  fetch('/api/position/modify', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
+  postTrade('/api/position/modify', {
       ticket,
       sl: Number(entryPx),
       tp: tpVal != null ? Number(tpVal) : 0,
-    }),
-  })
-    .then(r => r.json())
+    })
     .then(res => {
       if (!res.ok) {
         showToast(res.error || 'Break-Even rejected by broker (price may be on wrong side of entry)', true);
@@ -4478,12 +4605,7 @@ function submitCloseTrade(ratio = 1.0) {
   const errEl = document.getElementById('closeModalErr');
   const fullBtn = document.getElementById('closeFullBtn');
   if (fullBtn) fullBtn.textContent = '⏳ Closing on MT5...';
-  fetch('/api/position/close', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ ticket, volume: closeVol }),
-  })
-    .then(r => r.json())
+  postTrade('/api/position/close', { ticket, volume: closeVol })
     .then(res => {
       if (!res.ok) {
         if (fullBtn) fullBtn.textContent = `✖ Close 100% (${fullVol} lots)`;
@@ -4510,12 +4632,7 @@ function submitCloseTrade(ratio = 1.0) {
 function bulkClosePositions(filterMode) {
   const label = filterMode === 'WINNERS' ? 'all winning open positions' : 'ALL open positions';
   if (!confirm(`Are you sure you want to close ${label} immediately at market?`)) return;
-  fetch('/api/position/close_all', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ filter: filterMode }),
-  })
-    .then(r => r.json())
+  postTrade('/api/position/close_all', { filter: filterMode })
     .then(res => {
       showToast(res.message || `Closed ${res.closed_count || 0} trade(s)`, !res.ok);
       refreshLiveState();
@@ -4565,6 +4682,7 @@ document.addEventListener('keydown', e => {
     closePhoneModal();
     closeEditTradeModal();
     closeCloseTradeModal();
+    closeLoginModal();
   }
 });
 </script>
