@@ -103,8 +103,9 @@ class OrderSafetyMixin:
         orders_open() alone misses orders still on their way to MT5, so two signals
         on the same bar could both pass a limit.
         """
-        pending = sum(
-            not order.is_closed and not order.is_reduce_only
-            for order in self.cache.orders(instrument_id=iid, strategy_id=self.id)
-        )
-        return pending + len(self.cache.positions_open(instrument_id=iid, strategy_id=self.id))
+        cache = self.cache
+        unfinished = cache.client_order_ids(
+            instrument_id=iid, strategy_id=self.id
+        ) - cache.client_order_ids_closed(instrument_id=iid, strategy_id=self.id)
+        pending = sum(not cache.order(order_id).is_reduce_only for order_id in unfinished)
+        return pending + len(cache.positions_open(instrument_id=iid, strategy_id=self.id))

@@ -175,8 +175,8 @@ def scenario_short_shutdown_refused(fake, _node):
 
 
 def setup_leave_open(_fake):
-    import run_live
-    run_live._STRATEGY_PARAMS.update(manage_stop=False, close_on_stop=False)
+    import live_settings
+    live_settings.LONG_PARAMS.update(manage_stop=False, close_on_stop=False)
 
 
 scenario_leave_open = scenario_shutdown
@@ -203,6 +203,7 @@ def child(name: str, data_dir: Path) -> None:
     else:
         import run_live
 
+    run_live.single_instance.claim = lambda _magic: None  # tests run side by side
     globals().get(f"setup_{name}", lambda _f: None)(fake)
 
     result = {}

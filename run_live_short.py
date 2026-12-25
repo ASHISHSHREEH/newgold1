@@ -57,6 +57,8 @@ from adapters.mt5.config import MT5DataClientConfig
 from adapters.mt5.exec_config import MT5ExecClientConfig
 from adapters.mt5.factories import MT5DataClientFactory, MT5ExecClientFactory
 from adapters.mt5.instrument import PRICE_PRECISIONS, SIZE_PRECISIONS, build_all_instruments
+import single_instance
+from live_settings import SHORT_INSTRUMENT_ID, SHORT_PARAMS, SHORT_RISK_PCT
 from strategy.risk_sizing import probe_symbol_sizing
 
 # -- Credentials (same .env as run_live.py) ------------------------------------
@@ -74,13 +76,9 @@ _MT5_PASSWORD = os.environ.get("MT5_PASSWORD") or None
 _MT5_SERVER   = os.environ.get("MT5_SERVER") or None
 _MT5_TERMINAL = os.environ.get("MT5_TERMINAL_PATH") or None
 
-# -- Instrument / timeframe / risk ---------------------------------------------
-# S4-on-crypto only. H1 is the timeframe the edge was validated on.
+# -- Settings (the rest is in live_settings.py) ---------------------------------
 SYMBOLS = ("BITCOIN",)
-INSTRUMENT_ID = "BITCOIN.FXPRO"
-BAR_SPEC = "1-HOUR-LAST-EXTERNAL"
-
-RISK_PCT = 0.01   # fraction of account equity to risk per trade (over 1.5*ATR stop)
+INSTRUMENT_ID = SHORT_INSTRUMENT_ID
 
 # Fallback fixed lot if the sizing probe fails.
 FIXED_TRADE_SIZES: dict[str, str] = {INSTRUMENT_ID: "0.01"}
@@ -98,35 +96,6 @@ _MT5_COMMON = dict(
 
 DATA_CONFIG = MT5DataClientConfig(poll_interval_secs=0.25, **_MT5_COMMON)
 EXEC_CONFIG = MT5ExecClientConfig(poll_interval_secs=1.0, magic=20002, **_MT5_COMMON)
-
-# -- Base strategy params (sizing is merged in at startup) ----------------------
-_BASE_PARAMS = dict(
-    instruments=(INSTRUMENT_ID,),
-    bar_spec=BAR_SPEC,
-    oms_type="HEDGING",
-    fast_ema_period=20,
-    slow_ema_period=50,
-    atr_period=14,
-    warmup_bars=200,
-    max_per_instrument=2,
-    max_total=2,
-    detectors=("S4",),
-    donchian_period=20,
-    sl_atr_mult=1.5,
-    tp_atr_mult=3.0,
-    # Validated exit for S4: pure 1:2 bracket, no breakeven, no trail, no flip.
-    breakeven_r=1e9,
-    trail_sl=False,
-    exit_on_regime_flip=False,
-    # Regime filter OFF (the simple one hurt in testing).
-    regime_slope_bars=0,
-    regime_require_below_slow=False,
-    # On shutdown, re-send refused closes once a second for up to 8 s.
-    manage_stop=True,
-    market_exit_interval_ms=1000,
-    market_exit_max_attempts=8,
-)
-
 
 def _mt5_kwargs() -> dict:
     kw: dict = {}
@@ -160,9 +129,9 @@ def resolve_sizing() -> dict:
         if acct is None or spec is None:
             print("[sizing] probe returned nothing -> FIXED 0.01 lot")
             return dict(trade_sizes=dict(FIXED_TRADE_SIZES))
-        risk_jpy = float(acct.equity) * RISK_PCT
+        risk_jpy = float(acct.equity) * SHORT_RISK_PCT
         print(f"[sizing] equity={acct.equity:.0f} {acct.currency}  "
-              f"risk/trade={risk_jpy:.0f} JPY ({RISK_PCT:.1%})")
+              f"risk/trade={risk_jpy:.0f} JPY ({SHORT_RISK_PCT:.1%})")
         print(f"[sizing] BITCOIN jpy/price/lot={spec.jpy_per_price_per_lot:.1f}  "
               f"vol[min/step/max]={spec.volume_min}/{spec.volume_step}/{spec.volume_max}")
         return dict(
@@ -180,7 +149,7 @@ def resolve_sizing() -> dict:
 
 
 def build_node_config(sizing_kwargs: dict) -> TradingNodeConfig:
-    params = dict(_BASE_PARAMS)
+    params = dict(SHORT_PARAMS)
     params.update(sizing_kwargs)
     return TradingNodeConfig(
         trader_id="SHORT-001",   # distinct from the long node's TRADER-001
@@ -228,6 +197,7 @@ def main() -> None:
         print(f"[probe] sizing mode: {mode}")
         return
 
+    single_instance.claim(EXEC_CONFIG.magic)
     _install_shutdown_handlers()
 
     node = TradingNode(config=build_node_config(sizing))
