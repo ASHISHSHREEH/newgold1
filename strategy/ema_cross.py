@@ -4,16 +4,21 @@ EMA crossover strategy — multiple instruments, position limits per instrument 
 Entry:  fast EMA crosses above slow EMA (golden cross) → market BUY.
 Exit:   fast EMA crosses below slow EMA (death cross)  → close all longs for that instrument.
 
-SL/TP (managed bar-by-bar internally):
+SL/TP (decided bar by bar, and mirrored to the broker when trading live):
   - Initial SL = entry - sl_atr_mult * ATR
   - Initial TP = entry + tp_atr_mult * ATR  (default 4.0 → 2:1 ratio with sl=2.0)
   - Once profit >= breakeven_r * initial_risk → SL moves to entry (breakeven, no loss possible)
   - After breakeven, SL trails at (close - initial_risk) whenever that is higher than current SL
+  - The broker holds the same levels, so they work between bars and if the bot stops
+  - Levels changed by hand or on the dashboard are taken over, not overwritten
 
 Limits
 ------
 max_per_instrument : max open positions per symbol (default 2)
 max_total          : max total open positions across all symbols (default 10)
+risk_pct           : lots are sized so the stop loses this share of equity (0 = fixed lots)
+groups             : instruments that move together share max_per_group
+daily_loss_pct     : no new trades once the day's loss, open trades included, reaches this
 """
 
 from __future__ import annotations
@@ -24,12 +29,16 @@ from nautilus_trader.indicators.averages import ExponentialMovingAverage
 from nautilus_trader.indicators.volatility import AverageTrueRange
 from nautilus_trader.model.data import Bar, BarType
 from nautilus_trader.model.enums import OrderSide
-from nautilus_trader.model.events import OrderDenied, OrderRejected, PositionClosed, PositionOpened
+from nautilus_trader.model.events import PositionClosed, PositionOpened
 from nautilus_trader.model.identifiers import InstrumentId, PositionId
 from nautilus_trader.model.objects import Quantity
 from nautilus_trader.model.position import Position
 from nautilus_trader.trading.config import StrategyConfig
 from nautilus_trader.trading.strategy import Strategy
+
+from adapters.live_state import ACCOUNT_KEY, MODIFY_SLTP_ENDPOINT, position_key, read_state
+from strategy.order_safety import OrderSafetyMixin
+from strategy.risk_sizing import SymbolSizing, lot_for_risk
 
 try:
     import monitor_shared as _mon
@@ -63,9 +72,20 @@ class EMACrossConfig(StrategyConfig, frozen=True):
     # further refusal, up to close_retry_max_secs.
     close_retry_secs: float = 5.0
     close_retry_max_secs: float = 300.0
+    # False leaves trades open on shutdown, to be adopted at the next start.
+    close_on_stop: bool = True
+    # Risk-based lots (live only): needs a sizing entry per instrument, with the
+    # keyword arguments of risk_sizing.SymbolSizing. 0.0 = use trade_sizes.
+    risk_pct: float = 0.0
+    sizing: dict[str, dict] = {}
+    # Instrument → group name; each group shares max_per_group open positions.
+    groups: dict[str, str] = {}
+    max_per_group: int = 2
+    # Stop opening trades for the day at this loss, as a share of equity. 0.0 = off.
+    daily_loss_pct: float = 0.0
 
 
-class EMACross(Strategy):
+class EMACross(OrderSafetyMixin, Strategy):
     def __init__(self, config: EMACrossConfig | None = None) -> None:
         super().__init__(config or EMACrossConfig())
 
@@ -91,11 +111,13 @@ class EMACross(Strategy):
         # (captured for future ML training, written to the trades DB on close).
         self._pos_mfe: dict[PositionId, float] = {}
         self._pos_mae: dict[PositionId, float] = {}
-        # Positions the strategy has decided to close, from the first close order
-        # until the position is confirmed closed. Prevents double-closes; a refused
-        # close stays in here while its retry timer runs.
-        self._pending_close: set[PositionId] = set()
-        self._close_refusals: dict[PositionId, int] = {}
+        self._init_order_safety()
+        # Broker-side (sl, tp): last levels seen before, and requested by, our last change.
+        self._broker_levels: dict[PositionId, tuple] = {}
+        self._requested_levels: dict[PositionId, tuple] = {}
+        self._sizing = {
+            InstrumentId.from_str(k): SymbolSizing(**v) for k, v in self.config.sizing.items()
+        }
 
         for iid in self._instrument_ids:
             self._fast_emas[iid] = ExponentialMovingAverage(self.config.fast_ema_period)
@@ -144,11 +166,13 @@ class EMACross(Strategy):
                 self._mark_closing(pos.id, "SHUTDOWN")
 
     def on_stop(self) -> None:
+        if not self.config.close_on_stop:
+            return
         if self.config.manage_stop:
             for pos in self.cache.positions_open(strategy_id=self.id):
                 self._log.error(
                     f"STILL OPEN AT SHUTDOWN {pos.id} ({pos.instrument_id}) -- "
-                    f"close it in MT5; the bot will not manage it after a restart"
+                    f"close it in MT5 or restart the bot to manage it"
                 )
             return
         for iid in self._instrument_ids:
@@ -178,6 +202,10 @@ class EMACross(Strategy):
         self._pos_mfe[pid] = 0.0
         self._pos_mae[pid] = 0.0
 
+        # The broker got levels based on the signal bar; move them to the real fill.
+        self._broker_levels[pid] = self._entry_order_levels(event.opening_order_id)
+        self._request_broker_levels(iid, pid)
+
         if _MONITOR:
             sl_val = self._pos_sl[pid] if self._pos_sl[pid] > -1e17 else None
             tp_val = self._pos_tp[pid] if self._pos_tp[pid] < 1e17 else None
@@ -198,76 +226,103 @@ class EMACross(Strategy):
 
     def on_position_closed(self, event: PositionClosed) -> None:
         pid = event.position_id
-        self._pending_close.discard(pid)
-        self._close_refusals.pop(pid, None)
-        self._cancel_close_retry(pid)
+        self._forget_close(pid)
         self._pos_entry.pop(pid, None)
         self._pos_sl.pop(pid, None)
         self._pos_tp.pop(pid, None)
         self._pos_risk.pop(pid, None)
         self._pos_mfe.pop(pid, None)
         self._pos_mae.pop(pid, None)
+        self._broker_levels.pop(pid, None)
+        self._requested_levels.pop(pid, None)
 
     # -------------------------------------------------------------------------
-    # Refused closes — retry until the position is really closed
+    # Positions from before a restart
     # -------------------------------------------------------------------------
 
-    def on_order_rejected(self, event: OrderRejected) -> None:
-        self._on_order_refused(event)
+    def _adopt_positions(self, iid: InstrumentId) -> None:
+        """Rebuild stop management for trades that were already open in MT5."""
+        for pos in self.cache.positions_open(instrument_id=iid, strategy_id=self.id):
+            pid = pos.id
+            if pid in self._pos_sl or pid in self._pending_close:
+                continue
+            entry = pos.avg_px_open
+            state = read_state(self.cache, position_key(pid)) or {}
+            sl, tp = state.get("sl"), state.get("tp")
+            # The target never moves, so it still tells the original risk.
+            if tp and self.config.tp_atr_mult > 0:
+                risk = (tp - entry) * self.config.sl_atr_mult / self.config.tp_atr_mult
+            elif sl and sl < entry:
+                risk = entry - sl
+            else:
+                risk = self.config.sl_atr_mult * self._atrs[iid].value
+            risk = max(risk, 0.0)
 
-    def on_order_denied(self, event: OrderDenied) -> None:
-        self._on_order_refused(event)
+            self._pos_entry[pid] = entry
+            self._pos_risk[pid] = risk
+            self._pos_sl[pid] = sl or (entry - risk if risk > 0 else -1e18)
+            self._pos_tp[pid] = tp or 1e18
+            # MFE/MAE before the restart are unknown, so they are not tracked.
+            self._broker_levels[pid] = (sl, tp)
+            self._request_broker_levels(iid, pid)
+            self._publish_levels(pid)
+            self._log.info(
+                f"ADOPTED {pid}  entry={entry:.2f}  sl={self._pos_sl[pid]:.2f}"
+                f"  tp={self._pos_tp[pid]:.2f}  risk={risk:.2f}"
+            )
+            if self._fast_emas[iid].value < self._slow_emas[iid].value:
+                self._log.info(f"{pid}: the exit cross happened while the bot was down")
+                self._submit_close(pos, "EMA")
 
-    def _on_order_refused(self, event: OrderRejected | OrderDenied) -> None:
-        # Only closing orders are submitted against an existing position ID.
-        pid = self.cache.position_id(event.client_order_id)
-        if pid is None or pid not in self._pending_close:
+    # -------------------------------------------------------------------------
+    # Broker-side SL/TP
+    # -------------------------------------------------------------------------
+
+    def _entry_order_levels(self, client_order_id) -> tuple:
+        order = self.cache.order(client_order_id)
+        levels = dict(t.split(":", 1) for t in (order.tags or ()) if ":" in t) if order else {}
+        return tuple(float(levels[k]) if k in levels else None for k in ("SL", "TP"))
+
+    def _own_levels(self, iid: InstrumentId, pid: PositionId) -> tuple:
+        instrument = self.cache.instrument(iid)
+        prec = instrument.price_precision if instrument else 2
+        sl, tp = self._pos_sl[pid], self._pos_tp[pid]
+        return (
+            round(sl, prec) if sl > -1e17 else None,
+            round(tp, prec) if tp < 1e17 else None,
+        )
+
+    def _request_broker_levels(self, iid: InstrumentId, pid: PositionId) -> None:
+        levels = self._own_levels(iid, pid)
+        self._requested_levels[pid] = levels
+        if levels == self._broker_levels.get(pid):
             return
-        if self.is_exiting():
-            return  # the market exit re-sends refused closes itself
-
-        refusals = self._close_refusals.get(pid, 0) + 1
-        self._close_refusals[pid] = refusals
-        delay = min(
-            self.config.close_retry_secs * 2 ** min(refusals - 1, 30),
-            self.config.close_retry_max_secs,
-        )
-        self.clock.set_time_alert(
-            name=self._close_retry_name(pid),
-            alert_time=self.clock.utc_now() + timedelta(seconds=delay),
-            callback=lambda _event: self._retry_close(pid),
-            override=True,
-        )
-        msg = f"Close refused for {event.instrument_id.symbol.value} (#{pid}): {event.reason}"
-        self._log.error(f"{msg} -- refusal {refusals}, retrying in {delay:.0f}s")
-        if _MONITOR:
-            _mon.push_activity(
-                "TRADE",
-                f"{msg} · retrying in {delay:.0f}s",
-                symbol=event.instrument_id.symbol.value,
-                level="ERROR",
+        if MODIFY_SLTP_ENDPOINT in self.msgbus.endpoints():  # not in backtests
+            self.msgbus.send(
+                MODIFY_SLTP_ENDPOINT,
+                {"ticket": int(pid.value), "sl": levels[0], "tp": levels[1]},
             )
 
-    def _retry_close(self, pid: PositionId) -> None:
-        if self.is_exiting():
+    def _take_over_manual_levels(self, iid: InstrumentId, pid: PositionId) -> None:
+        """If someone else changed the levels at the broker, use theirs."""
+        state = read_state(self.cache, position_key(pid))
+        if state is None:
             return
-        pos = self.cache.position(pid)
-        if pos is None or pos.is_closed:
-            return
-        self._log.info(f"RETRY CLOSE {pid}")
-        self.close_position(pos)
+        broker = (state["sl"], state["tp"])
+        if broker not in (self._requested_levels.get(pid), self._broker_levels.get(pid)):
+            self._log.info(f"SL/TP of {pid} changed outside the bot: {broker}")
+            self._pos_sl[pid] = broker[0] if broker[0] else -1e18
+            self._pos_tp[pid] = broker[1] if broker[1] else 1e18
+            self._publish_levels(pid)
+        # Anything else is our last request, or a refused one that is sent again below.
+        self._broker_levels[pid] = broker
 
-    @staticmethod
-    def _close_retry_name(pid: PositionId) -> str:
-        return f"CLOSE_RETRY:{pid}"
-
-    def _cancel_close_retry(self, pid: PositionId) -> bool:
-        """Cancel a waiting retry; returns whether there was one."""
-        name = self._close_retry_name(pid)
-        if name not in self.clock.timer_names:
-            return False
-        self.clock.cancel_timer(name)
-        return True
+    def _publish_levels(self, pid: PositionId) -> None:
+        if _MONITOR:
+            sl, tp = self._pos_sl[pid], self._pos_tp[pid]
+            _mon.update_pos_sltp(
+                str(pid), sl if sl > -1e17 else None, tp if tp < 1e17 else None
+            )
 
     # -------------------------------------------------------------------------
     # Warmup callback
@@ -299,6 +354,7 @@ class EMACross(Strategy):
             f"Warmup done {iid} -- fast={fast.value:.2f}"
             f"  slow={slow.value:.2f}  atr={self._atrs[iid].value:.2f}"
         )
+        self._adopt_positions(iid)
         if self.config.enter_on_trend and fast.value > slow.value:
             self._log.info(f"enter_on_trend: fast > slow for {iid}, faking golden cross")
             self._fast_prev[iid] = slow.value - 0.01
@@ -349,7 +405,10 @@ class EMACross(Strategy):
         )
 
         if fast_prev <= slow_prev and fast_val > slow_val:
-            self._open_long(bar, iid)
+            if self._is_late(bar):
+                self._log.info(f"SKIP {iid}: the cross is on an old bar, received late")
+            else:
+                self._open_long(bar, iid)
         elif fast_prev >= slow_prev and fast_val < slow_val:
             self._close_all(iid)
 
@@ -359,6 +418,11 @@ class EMACross(Strategy):
     # -------------------------------------------------------------------------
     # Helpers
     # -------------------------------------------------------------------------
+
+    def _is_late(self, bar: Bar) -> bool:
+        """True for a bar missed during a disconnect and delivered afterwards."""
+        interval_ns = bar.bar_type.spec.timedelta.total_seconds() * 1e9
+        return self.clock.timestamp_ns() - bar.ts_event > 2 * interval_ns  # ts_event = bar open
 
     def _mark_closing(self, pid: PositionId, reason: str) -> None:
         self._pending_close.add(pid)
@@ -387,6 +451,7 @@ class EMACross(Strategy):
             if pid not in self._pos_sl:
                 continue
 
+            self._take_over_manual_levels(iid, pid)
             sl = self._pos_sl[pid]
             tp = self._pos_tp[pid]
             entry = self._pos_entry[pid]
@@ -395,12 +460,11 @@ class EMACross(Strategy):
             # ── Track MAE/MFE (long-only: favorable = high-entry, adverse = entry-low) ──
             fav = high - entry
             adv = entry - low
-            if fav > self._pos_mfe.get(pid, 0.0):
-                self._pos_mfe[pid] = fav
-            if adv > self._pos_mae.get(pid, 0.0):
-                self._pos_mae[pid] = adv
-            if _MONITOR:
-                _mon.update_excursion(str(pid), self._pos_mae[pid], self._pos_mfe[pid])
+            if pid in self._pos_mfe:  # not for trades adopted after a restart
+                self._pos_mfe[pid] = max(fav, self._pos_mfe[pid])
+                self._pos_mae[pid] = max(adv, self._pos_mae[pid])
+                if _MONITOR:
+                    _mon.update_excursion(str(pid), self._pos_mae[pid], self._pos_mfe[pid])
 
             # ── TP hit ──────────────────────────────────────────────────────
             if high >= tp:
@@ -447,32 +511,72 @@ class EMACross(Strategy):
                         f"SL TRAIL {pid}  sl={trail:.2f}  close={close:.2f}"
                     )
 
+            self._request_broker_levels(iid, pid)
+
     # -------------------------------------------------------------------------
     # Order helpers
     # -------------------------------------------------------------------------
 
+    def _daily_loss_reached(self) -> bool:
+        if self.config.daily_loss_pct <= 0:
+            return False
+        account = read_state(self.cache, ACCOUNT_KEY)
+        if account is None:
+            return True  # the limit cannot be checked, so do not add risk
+        start_equity = account["equity"] - account["day_pnl"]
+        return account["day_pnl"] <= -self.config.daily_loss_pct * start_equity
+
+    def _quantity_for(self, iid: InstrumentId, atr: float) -> Quantity | None:
+        """Lots for a new trade, or None to skip it."""
+        if self.config.risk_pct <= 0:
+            return self._trade_sizes[iid]
+        account = read_state(self.cache, ACCOUNT_KEY)
+        spec = self._sizing.get(iid)
+        if account is None or spec is None:
+            self._log.error(f"SKIP {iid}: cannot size the trade (account or symbol data missing)")
+            return None
+        budget = account["equity"] * self.config.risk_pct
+        lots = lot_for_risk(budget, self.config.sl_atr_mult * atr, spec)
+        if lots <= 0:
+            self._log.info(f"SKIP {iid}: the smallest lot risks more than {budget:.0f}")
+            return None
+        instrument = self.cache.instrument(iid)
+        return Quantity(lots, instrument.size_precision if instrument else 2)
+
     def _open_long(self, bar: Bar, iid: InstrumentId) -> None:
-        open_orders = len(self.cache.orders_open(instrument_id=iid, strategy_id=self.id))
-        open_positions = len(self.cache.positions_open(instrument_id=iid, strategy_id=self.id))
-        per_instrument = open_orders + open_positions
+        per_instrument = self._exposure(iid)
         if per_instrument >= self.config.max_per_instrument:
             self._log.info(
                 f"SKIP {iid}: already at max_per_instrument={self.config.max_per_instrument}"
             )
             return
 
-        total = sum(
-            len(self.cache.positions_open(instrument_id=i, strategy_id=self.id))
-            + len(self.cache.orders_open(instrument_id=i, strategy_id=self.id))
-            for i in self._instrument_ids
-        )
+        total = sum(self._exposure(i) for i in self._instrument_ids)
         if total >= self.config.max_total:
             self._log.info(
                 f"SKIP {iid}: total positions={total} >= max_total={self.config.max_total}"
             )
             return
 
+        group = self.config.groups.get(str(iid))
+        if group is not None:
+            in_group = sum(
+                self._exposure(i)
+                for i in self._instrument_ids
+                if self.config.groups.get(str(i)) == group
+            )
+            if in_group >= self.config.max_per_group:
+                self._log.info(f"SKIP {iid}: {in_group} open in group '{group}'")
+                return
+
+        if self._daily_loss_reached():
+            self._log.warning(f"SKIP {iid}: daily loss limit reached")
+            return
+
         atr = self._atrs[iid].value
+        quantity = self._quantity_for(iid, atr)
+        if quantity is None:
+            return
         close = float(bar.close)
         sl_approx = close - self.config.sl_atr_mult * atr
         tp_approx = close + self.config.tp_atr_mult * atr
@@ -490,14 +594,14 @@ class EMACross(Strategy):
         order = self.order_factory.market(
             instrument_id=iid,
             order_side=OrderSide.BUY,
-            quantity=self._trade_sizes[iid],
+            quantity=quantity,
             tags=tags or None,
         )
         self.submit_order(order)
         if _MONITOR:
             _mon.push_activity(
                 "SIGNAL",
-                f"Submitted BUY {iid.symbol.value} ({self._trade_sizes[iid]} lots) @ {bar.close} · SL {sl_approx:.{prec}f} · TP {tp_approx:.{prec}f}",
+                f"Submitted BUY {iid.symbol.value} ({quantity} lots) @ {bar.close} · SL {sl_approx:.{prec}f} · TP {tp_approx:.{prec}f}",
                 symbol=iid.symbol.value,
             )
         self._log.info(
