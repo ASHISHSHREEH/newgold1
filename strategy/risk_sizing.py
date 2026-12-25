@@ -38,8 +38,6 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
-import MetaTrader5 as mt5
-
 
 @dataclass(frozen=True)
 class SymbolSizing:
@@ -117,6 +115,8 @@ def probe_symbol_sizing(symbol: str) -> SymbolSizing | None:
     Threading: calls mt5.* -- run it at startup or in the exec worker thread,
     never concurrently with other mt5 calls from another thread.
     """
+    import MetaTrader5 as mt5  # imported here so backtests work without a terminal
+
     if not mt5.symbol_select(symbol, True):
         return None
     info = mt5.symbol_info(symbol)

@@ -17,8 +17,10 @@ alongside the long bot on the same demo account/terminal:
   - distinct trader_id ("SHORT-001") so internal state / client order ids don't
     collide with the long node ("TRADER-001");
   - HEDGING OMS, so a BITCOIN short coexists with any long on the same symbol;
-  - reconciliation=False (same as the long node) -> MUST START FLAT; restarting
-    with an open short orphans it;
+  - its own magic number (20002), so neither bot touches the other's trades;
+  - reconciliation=False (the long node picks open trades up again, this one does
+    not) -> START FLAT. A short left open by a crash is no longer managed here, but
+    the stop and target MT5 holds for it still work;
   - NO MonitorActor attached, so it does NOT write to data/trading_mt5.db or
     data/live_state.json (the long system's dashboard is untouched).
 
@@ -95,7 +97,7 @@ _MT5_COMMON = dict(
 )
 
 DATA_CONFIG = MT5DataClientConfig(poll_interval_secs=0.25, **_MT5_COMMON)
-EXEC_CONFIG = MT5ExecClientConfig(poll_interval_secs=1.0,  **_MT5_COMMON)
+EXEC_CONFIG = MT5ExecClientConfig(poll_interval_secs=1.0, magic=20002, **_MT5_COMMON)
 
 # -- Base strategy params (sizing is merged in at startup) ----------------------
 _BASE_PARAMS = dict(
@@ -119,6 +121,10 @@ _BASE_PARAMS = dict(
     # Regime filter OFF (the simple one hurt in testing).
     regime_slope_bars=0,
     regime_require_below_slow=False,
+    # On shutdown, re-send refused closes once a second for up to 8 s.
+    manage_stop=True,
+    market_exit_interval_ms=1000,
+    market_exit_max_attempts=8,
 )
 
 
@@ -180,7 +186,7 @@ def build_node_config(sizing_kwargs: dict) -> TradingNodeConfig:
         trader_id="SHORT-001",   # distinct from the long node's TRADER-001
         logging=LoggingConfig(log_level="INFO"),
         data_engine=LiveDataEngineConfig(time_bars_timestamp_on_close=True),
-        exec_engine=LiveExecEngineConfig(reconciliation=False),
+        exec_engine=LiveExecEngineConfig(reconciliation=False, inflight_check_interval_ms=0),
         data_clients={"MT5": DATA_CONFIG},
         exec_clients={"MT5": EXEC_CONFIG},
         strategies=[

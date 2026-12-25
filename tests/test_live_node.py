@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -67,16 +68,142 @@ def scenario_shutdown_refused(fake, _node):
     return {}
 
 
+def stop_of(fake, ticket):
+    return fake.positions[ticket].sl
+
+
+def setup_adopt(fake):
+    fake.add_position(501, price=1990.0, volume=0.02, sl=1970.0, tp=2030.0)
+    fake.add_position(502, price=1990.0, volume=0.05, sl=1800.0, magic=0)  # opened by hand
+
+
+def scenario_adopt(fake, _node):
+    """An open trade is managed again: breakeven, trailing, and the broker stop follows."""
+    time.sleep(3)
+    fake.closes["GOLD"].append(2015.0)
+    moved = wait_for(lambda: stop_of(fake, 501) == 1995.0, 8)
+    fake.positions[501].sl = 1998.0  # moved by hand
+    time.sleep(2)
+    fake.closes["GOLD"].append(2010.0)
+    time.sleep(3)
+    return {"moved": moved, "manual_kept": stop_of(fake, 501), "other": stop_of(fake, 502)}
+
+
+def setup_adopt_after_exit(fake):
+    fake.add_position(501, price=2300.0, sl=1500.0, tp=2800.0)
+
+
+def scenario_adopt_after_exit(fake, _node):
+    """The market turned down while the bot was away, so the trade is closed."""
+    return {"closed": wait_for(lambda: not fake.positions, 10)}
+
+
+def scenario_external_close(fake, _node):
+    open_by_cross(fake)
+    ticket, p = next(iter(fake.positions.items()))
+    fake.close_at_broker(ticket, 2550.0, fake.DEAL_REASON_EXPERT, volume=0.01)
+    time.sleep(2.5)
+    fake.close_at_broker(ticket, 2500.0, fake.DEAL_REASON_SL)
+    time.sleep(2.5)
+    return {"own_closes": fake.close_attempts}
+
+
+def scenario_lost_replies(fake, _node):
+    fake.lose_replies = 1
+    open_by_cross(fake)
+    opened = len(fake.positions)
+    fake.lose_replies = 1
+    fake.closes["GOLD"].append(1500.0)
+    closed = wait_for(lambda: not fake.positions, 15)
+    time.sleep(2)
+    return {"opened": opened, "closed": closed, "attempts": fake.close_attempts}
+
+
+def scenario_partial_fills(fake, _node):
+    fake.partial = 0.02
+    open_by_cross(fake)
+    volume = next(iter(fake.positions.values())).volume
+    fake.partial = 0.01
+    fake.closes["GOLD"].append(1500.0)
+    closed = wait_for(lambda: not fake.positions, 15)
+    time.sleep(1.5)
+    return {"volume": volume, "closed": closed, "attempts": fake.close_attempts}
+
+
+def scenario_bars(fake, _node):
+    time.sleep(3)
+    fake.closes["GOLD"].extend([2001.0, 2002.0, 2003.0])  # two were missed
+    time.sleep(2)
+    return {}
+
+
+def setup_late_history(fake):
+    setup_adopt(fake)
+    fake.no_history = 1
+
+
+def scenario_late_history(fake, _node):
+    """MT5 answers the first history request with nothing: the open trade must still
+    be managed once it arrives, and a bar that closed meanwhile is not counted twice."""
+    fake.closes["GOLD"].append(2005.0)
+    time.sleep(6)
+    fake.closes["GOLD"].append(2015.0)
+    return {"moved": wait_for(lambda: stop_of(fake, 501) == 1995.0, 8)}
+
+
+def scenario_short_refused_close(fake, _node):
+    """run_live_short.py: sells the first breakdown after a start, and retries a refused close."""
+    time.sleep(2)
+    fake.closes["BITCOIN"].append(1900.0)
+    assert wait_for(lambda: fake.positions), "a breakdown should open a short"
+    time.sleep(1.5)
+    side = next(iter(fake.positions.values())).type
+    fake.refuse_closes = 1
+    fake.closes["BITCOIN"].append(2500.0)  # through the stop
+    closed = wait_for(lambda: not fake.positions, 15)
+    time.sleep(1)
+    return {"side": side, "closed": closed, "attempts": fake.close_attempts}
+
+
+def scenario_short_shutdown_refused(fake, _node):
+    time.sleep(2)
+    fake.closes["BITCOIN"].append(1900.0)
+    assert wait_for(lambda: fake.positions)
+    time.sleep(1.5)
+    fake.refuse_closes = 2
+    return {}
+
+
+def setup_leave_open(_fake):
+    import run_live
+    run_live._STRATEGY_PARAMS.update(manage_stop=False, close_on_stop=False)
+
+
+scenario_leave_open = scenario_shutdown
+
+
+def setup_unreadable(fake):
+    import run_live
+    run_live.STARTUP_DEADLINE_SECS = 20.0
+    fake.positions_get = lambda **_kw: None
+
+
 def child(name: str, data_dir: Path) -> None:
     sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
     import fake_mt5
     fake = fake_mt5.install()
-    fake.closes["GOLD"] = list(UP if name == "restart_in_uptrend" else DOWN)
+    fake.closes["GOLD"] = list(UP if name in ("restart_in_uptrend", "adopt", "bars", "late_history") else DOWN)
 
     import monitor_actor
     monitor_actor._DATA_DIR = data_dir
     monitor_actor._BARS_DIR = data_dir / "bars"
-    import run_live
+    if name.startswith("short_"):
+        import run_live_short as run_live
+        fake.closes["BITCOIN"] = list(DOWN)
+    else:
+        import run_live
+
+    globals().get(f"setup_{name}", lambda _f: None)(fake)
 
     result = {}
     nodes = []
@@ -102,16 +229,30 @@ def child(name: str, data_dir: Path) -> None:
 
     threading.Thread(target=drive, daemon=True).start()
     run_live.main()
-    result["left_open"] = len(fake.positions)
+    result["left_open"] = sum(p.magic != 0 for p in fake.positions.values())
     result["close_attempts"] = fake.close_attempts
     (data_dir / "result.json").write_text(json.dumps(result), encoding="utf-8")
 
 
-def run(name: str, tmp_path: Path) -> tuple[dict, list[dict]]:
-    import sqlite3
-    proc = subprocess.run([sys.executable, __file__, name, str(tmp_path)], timeout=150,
+def start(name: str, tmp_path: Path) -> subprocess.CompletedProcess:
+    return subprocess.run([sys.executable, __file__, name, str(tmp_path)], timeout=150,
                           capture_output=True, text=True, encoding="utf-8", errors="replace",
                           env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+
+
+def run_short(name: str, tmp_path: Path) -> dict:
+    """The short bot has no monitor, so there is no trade database to read."""
+    proc = start(name, tmp_path)
+    out = tmp_path / "result.json"
+    assert out.exists(), (proc.stdout + proc.stderr)[-6000:]
+    result = json.loads(out.read_text(encoding="utf-8"))
+    assert "error" not in result, result
+    return result
+
+
+def run(name: str, tmp_path: Path) -> tuple[dict, list[dict]]:
+    import sqlite3
+    proc = start(name, tmp_path)
     out = tmp_path / "result.json"
     assert out.exists(), (proc.stdout + proc.stderr)[-6000:]
     result = json.loads(out.read_text(encoding="utf-8"))
@@ -154,6 +295,77 @@ def test_refused_shutdown_close_is_retried_and_recorded(tmp_path):
     assert result["left_open"] == 0
     assert result["close_attempts"] == 3
     assert [t["exit_reason"] for t in trades] == ["SHUTDOWN"]
+
+
+def test_open_trade_is_adopted_after_a_restart(tmp_path):
+    result, _ = run("adopt", tmp_path)
+    assert result["moved"]                    # trailed, and mirrored to the broker
+    assert result["manual_kept"] == 1998.0    # a stop moved by hand is not overwritten
+    assert result["other"] == 1800.0          # a trade opened by hand is not touched
+    assert result["left_open"] == 0
+
+
+def test_missed_exit_is_made_up_after_a_restart(tmp_path):
+    result, _ = run("adopt_after_exit", tmp_path)
+    assert result["closed"]
+
+
+def test_closes_outside_the_bot_are_recorded(tmp_path):
+    result, trades = run("external_close", tmp_path)
+    assert result["own_closes"] == 0
+    assert len(trades) == 1
+    assert trades[0]["exit_reason"] == "SL"
+    assert 2500.0 < trades[0]["exit_price"] < 2550.0  # average of both closes
+
+
+def test_lost_replies_are_checked_against_the_account(tmp_path):
+    result, trades = run("lost_replies", tmp_path)
+    assert (result["opened"], result["closed"], result["attempts"]) == (1, True, 1)
+    assert [t["exit_reason"] for t in trades] == ["SL"]
+
+
+def test_partial_fills(tmp_path):
+    result, trades = run("partial_fills", tmp_path)
+    assert result["volume"] == 0.02
+    assert result["closed"] and result["attempts"] == 2
+    assert len(trades) == 1 and trades[0]["lot_size"] == 0.02
+
+
+def test_each_bar_is_counted_once_and_missed_bars_arrive(tmp_path):
+    run("bars", tmp_path)
+    log = (tmp_path / "log.txt").read_text(encoding="utf-8")
+    closes = re.findall(r"BAR GOLD\.FXPRO close=([\d.]+)", log)
+    assert closes == ["2001.00", "2002.00", "2003.00"]
+
+
+def test_missing_price_history_is_requested_again(tmp_path):
+    result, _ = run("late_history", tmp_path)
+    assert result["moved"]
+    log = (tmp_path / "log.txt").read_text(encoding="utf-8")
+    assert re.findall(r"BAR GOLD\.FXPRO close=([\d.]+)", log) == ["2015.00"]
+
+
+def test_short_bot_retries_a_refused_close(tmp_path):
+    result = run_short("short_refused_close", tmp_path)
+    assert result["side"] == 1
+    assert result["closed"] and result["attempts"] == 2
+
+
+def test_short_bot_retries_a_refused_shutdown_close(tmp_path):
+    result = run_short("short_shutdown_refused", tmp_path)
+    assert result["left_open"] == 0 and result["close_attempts"] == 3
+
+
+def test_trades_can_stay_open_on_shutdown(tmp_path):
+    result, trades = run("leave_open", tmp_path)
+    assert result["left_open"] == 1
+    assert trades[0]["close_time"] is None
+
+
+def test_unreadable_positions_stop_the_start(tmp_path):
+    proc = start("unreadable", tmp_path)
+    assert proc.returncode == 1
+    assert "did not start trading" in proc.stdout
 
 
 if __name__ == "__main__":

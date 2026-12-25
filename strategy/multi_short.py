@@ -45,6 +45,7 @@ from nautilus_trader.model.objects import Quantity
 from nautilus_trader.trading.config import StrategyConfig
 from nautilus_trader.trading.strategy import Strategy
 
+from strategy.order_safety import OrderSafetyMixin
 from strategy.risk_sizing import SymbolSizing, lot_for_risk
 
 try:
@@ -78,6 +79,9 @@ class MultiShortConfig(StrategyConfig, frozen=True):
     tp_atr_mult: float = 3.0
     breakeven_r: float = 1.0       # move SL to entry after this many R profit (large = disable)
     trail_sl: bool = True
+    # A refused close is retried after this many seconds; the wait doubles each time.
+    close_retry_secs: float = 5.0
+    close_retry_max_secs: float = 300.0
     exit_on_regime_flip: bool = True  # golden cross closes all shorts (set False to isolate)
 
     # Detector params
@@ -99,7 +103,7 @@ class MultiShortConfig(StrategyConfig, frozen=True):
     volume_max: dict[str, float] = {}
 
 
-class MultiShortEMA(Strategy):
+class MultiShortEMA(OrderSafetyMixin, Strategy):
     def __init__(self, config: MultiShortConfig | None = None) -> None:
         super().__init__(config or MultiShortConfig())
 
@@ -133,7 +137,7 @@ class MultiShortEMA(Strategy):
         self._pos_risk: dict[PositionId, float] = {}
         self._pos_mfe: dict[PositionId, float] = {}
         self._pos_mae: dict[PositionId, float] = {}
-        self._pending_close: set[PositionId] = set()
+        self._init_order_safety()
 
         for iid in self._instrument_ids:
             self._fast_emas[iid] = ExponentialMovingAverage(self.config.fast_ema_period)
@@ -234,7 +238,7 @@ class MultiShortEMA(Strategy):
 
     def on_position_closed(self, event: PositionClosed) -> None:
         pid = event.position_id
-        self._pending_close.discard(pid)
+        self._forget_close(pid)
         self._pos_entry.pop(pid, None)
         self._pos_sl.pop(pid, None)
         self._pos_tp.pop(pid, None)
@@ -245,6 +249,16 @@ class MultiShortEMA(Strategy):
     # -------------------------------------------------------------------------
     # Warmup callback
     # -------------------------------------------------------------------------
+
+    def on_historical_data(self, data) -> None:
+        # Fill the S4 and slope windows from the warmup bars; otherwise S4 could not
+        # trade for the first donchian_period bars after every start.
+        if not isinstance(data, Bar):
+            return
+        iid = data.bar_type.instrument_id
+        self._prior_lows[iid].append(float(data.low))
+        if self.config.regime_slope_bars > 0 and self._slow_emas[iid].initialized:
+            self._slow_hist[iid].append(self._slow_emas[iid].value)
 
     def _on_warmup_done(self, iid: InstrumentId) -> None:
         fast = self._fast_emas[iid]
@@ -449,18 +463,12 @@ class MultiShortEMA(Strategy):
         return self._trade_sizes[iid]
 
     def _open_short(self, bar: Bar, iid: InstrumentId, atr: float, detector: str) -> None:
-        open_orders = len(self.cache.orders_open(instrument_id=iid, strategy_id=self.id))
-        open_positions = len(self.cache.positions_open(instrument_id=iid, strategy_id=self.id))
-        per_instrument = open_orders + open_positions
+        per_instrument = self._exposure(iid)
         if per_instrument >= self.config.max_per_instrument:
             self._log.info(f"SKIP {iid}: at max_per_instrument={self.config.max_per_instrument}")
             return
 
-        total = sum(
-            len(self.cache.positions_open(instrument_id=i, strategy_id=self.id))
-            + len(self.cache.orders_open(instrument_id=i, strategy_id=self.id))
-            for i in self._instrument_ids
-        )
+        total = sum(self._exposure(i) for i in self._instrument_ids)
         if total >= self.config.max_total:
             self._log.info(f"SKIP {iid}: total={total} >= max_total={self.config.max_total}")
             return
@@ -499,7 +507,8 @@ class MultiShortEMA(Strategy):
 
     def _close_all(self, iid: InstrumentId, reason: str = "EMA") -> None:
         for pos in self.cache.positions_open(instrument_id=iid, strategy_id=self.id):
-            if pos.id in self._pending_close:
+            # Skip a close that is in flight, but bring a waiting retry forward.
+            if pos.id in self._pending_close and not self._cancel_close_retry(pos.id):
                 continue
             self._clear_pos(pos.id, reason)
             self.close_position(pos)

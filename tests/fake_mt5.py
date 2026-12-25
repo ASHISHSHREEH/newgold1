@@ -9,16 +9,21 @@ import sys
 import threading
 import time
 import types
+from datetime import datetime
 from types import SimpleNamespace as NS
+from zoneinfo import ZoneInfo
 
-BROKER_OFFSET = 7200  # the broker clock runs 2 h ahead of UTC (winter)
+BROKER_OFFSET = int(datetime.now(ZoneInfo("Europe/Athens")).utcoffset().total_seconds())
 
 
 class FakeMT5(types.ModuleType):
     TRADE_ACTION_DEAL, TRADE_ACTION_SLTP = 1, 6
     ORDER_TYPE_BUY, ORDER_TYPE_SELL = 0, 1
     ORDER_TIME_GTC, ORDER_FILLING_IOC = 0, 1
-    TRADE_RETCODE_DONE, TRADE_RETCODE_NO_CHANGES = 10009, 10025
+    POSITION_TYPE_BUY, POSITION_TYPE_SELL = 0, 1
+    DEAL_TYPE_BUY, DEAL_TYPE_SELL = 0, 1
+    TRADE_RETCODE_DONE, TRADE_RETCODE_DONE_PARTIAL = 10009, 10010
+    TRADE_RETCODE_NO_CHANGES = 10025
     TRADE_RETCODE_INVALID_STOPS = 10016
     DEAL_ENTRY_IN, DEAL_ENTRY_OUT = 0, 1
     DEAL_REASON_EXPERT, DEAL_REASON_SL, DEAL_REASON_TP = 3, 4, 5
@@ -34,16 +39,25 @@ class FakeMT5(types.ModuleType):
         self.positions: dict[int, NS] = {}
         self.deals: list[NS] = []
         self.refuse_closes = 0   # refuse this many closing orders
+        self.lose_replies = 0    # execute this many orders but answer "timeout"
+        self.no_history = 0      # answer this many price-history requests with nothing
+        self.partial = None      # fill only this many lots of the next order
         self.close_attempts = 0
+        self.balance = 100_000.0
         self.next_ticket = 1000
-        self.t0 = int(time.time()) // 900 * 900 - 900 * 1000
+        self.now_bar = int(time.time()) // 900 * 900 + BROKER_OFFSET - 900  # newest closed bar
 
     def initialize(self, **_kw): return True
     def shutdown(self): return True
     def last_error(self): return (1, "Success")
 
+    def terminal_info(self): return NS(connected=True)
+    def symbol_select(self, *_a): return True
+    def symbol_info(self, _s): return NS(volume_min=0.01, volume_max=50.0, volume_step=0.01, digits=2)
+    def order_calc_profit(self, *_a): return 100.0  # yen per 1.0 price move per lot
+
     def account_info(self):
-        return NS(balance=100_000.0, equity=100_000.0, margin=0.0, currency="JPY", login=1)
+        return NS(balance=self.balance, equity=self.balance, margin=0.0, currency="JPY", login=1)
 
     def price(self, symbol): return self.closes[symbol][-1]
 
@@ -56,7 +70,12 @@ class FakeMT5(types.ModuleType):
     def copy_rates_from_pos(self, symbol, _tf, start, count):
         with self.lock:
             closes = list(self.closes.get(symbol, ()))
-        rows = [dict(time=self.t0 + 900 * i, open=c, high=c + 1, low=c - 1, close=c, tick_volume=1)
+            if closes and count > 5 and self.no_history > 0:
+                self.no_history -= 1
+                return None
+        n = self.first_n = getattr(self, "first_n", len(closes))
+        t0 = self.now_bar - 900 * (n - 1)
+        rows = [dict(time=t0 + 900 * i, open=c, high=c + 1, low=c - 1, close=c, tick_volume=1)
                 for i, c in enumerate(closes)]
         end = len(rows) - (start - 1)
         return rows[max(0, end - count):end] or None
@@ -78,31 +97,60 @@ class FakeMT5(types.ModuleType):
         return d
 
     def order_send(self, req):
+        reply = self._execute(req)
+        if self.lose_replies > 0 and reply.retcode in (10009, 10010) and req["action"] == 1:
+            self.lose_replies -= 1
+            return NS(retcode=10012, order=0, deal=0, price=0.0, volume=0.0, comment="Request timeout")
+        return reply
+
+    def close_at_broker(self, ticket, price, reason, volume=None):
+        """The broker's own stop, the dashboard or a manual close."""
+        with self.lock:
+            p = self.positions[ticket]
+            volume = volume or p.volume
+            p.volume = round(p.volume - volume, 2)
+            if p.volume <= 0:
+                del self.positions[ticket]
+            self.add_deal(ticket, 1, price, volume, (price - p.price_open) * volume * 100,
+                          reason=reason, symbol=p.symbol, type=1)
+
+    def add_position(self, ticket, symbol="GOLD", volume=0.02, price=2000.0, sl=0.0, tp=0.0, magic=20001):
+        t = time.time() + BROKER_OFFSET
+        self.positions[ticket] = NS(
+            ticket=ticket, symbol=symbol, type=0, volume=volume, price_open=price, price_current=price,
+            sl=sl, tp=tp, profit=0.0, swap=0.0, comment="", magic=magic, time=int(t), time_msc=int(t * 1000))
+
+    def _execute(self, req):
         with self.lock:
             if req["action"] == self.TRADE_ACTION_SLTP:
                 p = self.positions[req["position"]]
                 p.sl, p.tp = req.get("sl", 0.0), req.get("tp", 0.0)
                 return NS(retcode=self.TRADE_RETCODE_DONE, comment="ok")
             price, vol, ticket = self.price(req["symbol"]), req["volume"], req.get("position")
+            done = self.TRADE_RETCODE_DONE
+            if self.partial is not None:
+                vol, self.partial, done = self.partial, None, self.TRADE_RETCODE_DONE_PARTIAL
             if ticket is None:
                 self.next_ticket += 1
                 ticket = self.next_ticket
-                self.positions[ticket] = NS(
-                    ticket=ticket, symbol=req["symbol"], type=req["type"], volume=vol,
-                    price_open=price, price_current=price, sl=req.get("sl", 0.0),
-                    tp=req.get("tp", 0.0), profit=0.0, comment="", time=int(time.time()) + BROKER_OFFSET)
+                self.add_position(ticket, req["symbol"], vol, price, req.get("sl", 0.0),
+                                  req.get("tp", 0.0), req.get("magic", 0))
+                self.positions[ticket].type = req["type"]
                 deal = self.add_deal(ticket, 0, price, vol, symbol=req["symbol"], type=req["type"])
-                return NS(retcode=10009, order=ticket, deal=deal.ticket, price=price, volume=vol, comment="ok")
+                return NS(retcode=done, order=ticket, deal=deal.ticket, price=price, volume=vol, comment="ok")
             self.close_attempts += 1
             if self.refuse_closes > 0:
                 self.refuse_closes -= 1
                 return NS(retcode=10018, order=0, deal=0, price=0.0, volume=0.0, comment="Market closed")
             if ticket not in self.positions:
                 return NS(retcode=10036, order=0, deal=0, price=0.0, volume=0.0, comment="Position closed")
-            p = self.positions.pop(ticket)
+            p = self.positions[ticket]
+            p.volume = round(p.volume - vol, 2)
+            if p.volume <= 0:
+                del self.positions[ticket]
             profit = (price - p.price_open) * (1 if p.type == 0 else -1) * vol * 100
             deal = self.add_deal(ticket, 1, price, vol, profit, symbol=req["symbol"], type=req["type"])
-            return NS(retcode=10009, order=ticket, deal=deal.ticket, price=price, volume=vol, comment="ok")
+            return NS(retcode=done, order=ticket, deal=deal.ticket, price=price, volume=vol, comment="ok")
 
 
 def install() -> FakeMT5:
