@@ -1,5 +1,10 @@
 # Short-sell strategy — findings
 
+> **Correction, 2026-12-25: do not use the numbers in sections 3 to 5 and 7.** They were
+> made on price files in which whole-day bars were mixed into the hourly bars (late 2017
+> to October 2022), and without spread and overnight costs. Section 9 has the rerun on
+> clean data. The short bot's setup loses money there.
+
 Investigation of a short-side system for newgold (NautilusTrader 1.231 + MT5
 FxPro demo), built separately from the live long-only `EMACross`. This summarizes
 what was built, what was verified, and what the backtests actually showed.
@@ -23,8 +28,8 @@ terminal.
 | `strategy/risk_sizing.py` | JPY risk sizing via `order_calc_profit` (pure math + mt5 probe) |
 | `adapters/mt5/execution.py` (additive) | `modify_position_sltp` — venue-side SL/TP via `TRADE_ACTION_SLTP` |
 | `adapters/mt5/instrument.py` (additive) | optional `multiplier` arg on `build_gold_instrument` (default 1 → live unchanged) |
-| `pull_all_h1.py`, `build_catalog_multi.py` | pull H1 for all 6 instruments → `catalog_multi/` |
-| `run_backtest_short.py`, `run_backtest_multi.py`, `run_backtest_multi_all.py`, `run_exit_variants.py` | backtest/diagnostic runners |
+| `pull_history.py`, `build_catalog_multi.py` | pull H1 for all 6 instruments → `catalog_multi/` |
+| `run_backtest_short.py`, `run_edge_hunt.py`, `run_exit_variants.py` | backtest/diagnostic runners |
 | `tests/test_sltp_modify.py`, `test_sltp_integration.py`, `test_risk_sizing.py`, `test_short_live_check.py` | demo-verified tests |
 
 The live long-only system was never modified. The two edits to live adapter files
@@ -180,6 +185,31 @@ WTI 1000, indices/BTC 1.
 
 ---
 
-*Reproduce:* `pull_all_h1.py` → `build_catalog_multi.py` →
-`run_backtest_multi_all.py --start … --end …` and
-`run_exit_variants.py --start … --end …`.
+## 9. Rerun on clean data, 2026-12-25
+
+H1, October 2015 (US indices August 2018, BITCOIN April 2017) to October 2026, one
+market at a time, after spread and overnight costs. Results are per trade in R, where
+1 R is the amount risked at the first stop. |t| above 2 would be needed to call a single
+result more than luck, and more than that when the best of many is picked.
+
+Pure 1:2 bracket (the short bot's exit):
+
+| market | S1 cross | S2 pullback | S4 breakdown |
+|---|---|---|---|
+| GOLD | -0.074 (n 626, t -1.3) | -0.045 (n 1,656, t -1.3) | -0.058 (n 1,596, t -1.7) |
+| #USNDAQ100 | +0.027 (n 432, t +0.4) | -0.096 (n 1,068, t -2.3) | -0.009 (n 1,247, t -0.2) |
+| #USSPX500 | -0.012 (n 437, t -0.2) | -0.124 (n 1,082, t -3.0) | -0.076 (n 1,179, t -1.9) |
+| WTI | -0.078 (n 590, t -1.4) | -0.090 (n 1,540, t -2.5) | -0.029 (n 1,776, t -0.9) |
+| BITCOIN | -0.096 (n 653, t -1.7) | -0.019 (n 1,652, t -0.5) | -0.066 (n 1,600, t -1.9) |
+| #Japan225 | +0.006 (n 616, t +0.1) | -0.087 (n 1,578, t -2.5) | -0.069 (n 1,692, t -2.0) |
+
+- Of 54 combinations (6 markets, 3 detectors, 3 exits), 7 end above zero. The best makes
+  +0.03 R per trade with t below 1, which is what luck alone produces.
+- The short bot's own setup (BITCOIN, S4, pure bracket) loses 0.07 R per trade over
+  1,600 trades. In 2022, its best case in section 3.2, it makes +0.03 R (t 0.3).
+- The costs are estimates (`backtest_engine.py`), but they do not hide an edge: before
+  costs the best of these 18 is BITCOIN S2 with +0.06 R (t 1.7), and 13 are below zero.
+
+*Reproduce:* `pull_history.py`, then `build_catalog_multi.py`, then
+`run_backtest_short.py` and
+`run_edge_hunt.py --windows full --detectors S1,S2,S4 --exit pure,flip,baseline`.

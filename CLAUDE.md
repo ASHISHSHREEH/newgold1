@@ -20,7 +20,9 @@
 
 ## Data
 - Source: MetaTrader5 package, local terminal only
-- History: M5/H1/D1 back to 2008-03-11; M1 at least to 2020-12
+- History: D1 back to 2008-03-11; M1 at least to 2020-12
+- FxPro H1 history before Sept 2015 is daily bars only, and late 2017 to 2022-10-20 has
+  whole-day bars at midnight. Never test on raw files: price_history.py cleans them.
 - copy_rates_range error (-2, 'Terminal: Invalid params') means
   "no data in that range", not a bad call. Prefer copy_rates_from_pos.
 

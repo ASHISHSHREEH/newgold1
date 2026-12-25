@@ -4,6 +4,9 @@
  Written 2026-10-07
 ===============================================================================
 
+UPDATE 2026-12-25: DECIDED AND BUILT. The strategy decides the levels, and every change
+is sent to MT5, so both sides hold the same stop and target. The text below is history.
+
 -------------------------------------------------------------------------------
  THE PROBLEM (why this doc exists)
 -------------------------------------------------------------------------------

@@ -58,8 +58,7 @@ enough historical bars to "warm up" before it can trade (warmup_bars = 200).
 Configuration:
   fast_ema_period = 20   (20-bar EMA, reacts faster to price changes)
   slow_ema_period = 50   (50-bar EMA, smoother long-term trend)
-  bar_spec (live)        = "15-MINUTE-LAST-EXTERNAL"  (15-minute bars)
-  bar_spec (backtest)    = "1-HOUR-LAST-EXTERNAL"     (1-hour bars)
+  bar_spec               = "15-MINUTE-LAST-EXTERNAL"  (15-minute bars)
 
 
 --------------------------------------------------------------------------------
@@ -76,15 +75,10 @@ normal noise.
   Initial SL = entry price  -  (sl_atr_mult × ATR)
   Initial TP = entry price  +  (tp_atr_mult × ATR)
 
-Live settings:
+Settings (live and backtest, see live_settings.py):
   sl_atr_mult = 1.5   →   SL is 1.5 × ATR below entry
   tp_atr_mult = 3.0   →   TP is 3.0 × ATR above entry
   Risk-reward ratio  = 3.0 / 1.5 = 2:1
-
-Backtest settings:
-  sl_atr_mult = 2.0
-  tp_atr_mult = 4.0
-  Risk-reward ratio  = 4.0 / 2.0 = 2:1
 
 Example (GOLD, ATR = 10.00, entry at 4000.00):
   SL = 4000.00 - (1.5 × 10.00) = 3985.00
@@ -93,6 +87,10 @@ Example (GOLD, ATR = 10.00, entry at 4000.00):
 Every bar, the strategy checks:
   bar.high >= TP  →  close position (take profit)
   bar.low  <= SL  →  close position (stop loss)
+
+MT5 holds the same stop and target, also after the stop has moved, so they work
+between bars and while the bot is stopped. If you move a stop or target by hand in MT5
+or on the dashboard, the bot takes over your level.
 
 
 --------------------------------------------------------------------------------
@@ -141,20 +139,21 @@ If a golden cross fires but a limit is already reached, the signal is skipped.
 The strategy also counts PENDING orders (submitted but not yet filled) toward
 the limit, to prevent a burst of fills after multiple quick crosses.
 
+Risk limits (live_settings.py):
+  RISK_PCT       = 0.02   lots are chosen so that the first stop loses at most 2% of
+                          the account; a trade is skipped if the smallest lot risks more
+  DAILY_LOSS_PCT = 0.06   no new trades after the account lost 6% in one broker day
+  GROUPS                  the three stock indices together may hold 2 trades
+
 
 --------------------------------------------------------------------------------
-7. ENTER ON TREND (LIVE ONLY)
+7. ENTER ON TREND
 --------------------------------------------------------------------------------
 
-On live trading, enter_on_trend = False (True bought every uptrend on each restart).
+enter_on_trend = False. The bot waits for a new cross after every start.
 
-When the strategy starts up after the warmup period, if the fast EMA is
-already above the slow EMA (price is already trending up), it pretends a
-golden cross just happened and opens a trade immediately. Without this,
-the strategy would wait for the next actual cross, which could take hours
-or days while the trend is already running.
-
-On backtest, enter_on_trend = False (avoids false signals at history start).
+With True, it opens a trade at once if the fast EMA is already above the slow EMA. That
+bought every uptrend again on each restart, so it is switched off.
 
 
 --------------------------------------------------------------------------------
@@ -213,17 +212,19 @@ when a close is needed, command.position_id.value is already the ticket.
 10. BACKTEST
 --------------------------------------------------------------------------------
 
-File: run_backtest.py
-Data source: H1 (1-hour) bars from MT5, stored in a Parquet catalog.
+run_backtest.py runs the live strategy with the live settings (live_settings.py) on
+history from MT5. Stops and targets fill inside the bar as at the broker, and spread and
+overnight costs are charged. The costs are estimates: compare SPREADS and FINANCING in
+backtest_engine.py with MT5 (right click a symbol, Specification).
 
-To run:
-  .venv\Scripts\python pull_h1.py          # download H1 bars from MT5
-  .venv\Scripts\python build_catalog.py    # convert to Parquet catalog
-  .venv\Scripts\python run_backtest.py     # run the backtest
+To run (use --timeframe M15 in all three for the bars the live bot trades):
+  .venv\Scripts\python pull_history.py           # download bars from MT5
+  .venv\Scripts\python build_catalog_multi.py    # clean and check them, build the catalog
+  .venv\Scripts\python run_backtest.py           # run the backtest
 
-The backtest saves a checkpoint after each run (.last_run_ts). Subsequent
-runs only process new bars since the last checkpoint (plus a warmup window).
-Use --full flag to force a complete re-run from all history.
+FxPro's history from late 2017 to October 2022 holds bars at midnight that contain the
+whole day. A test on uncleaned bars looks into the future. build_catalog_multi.py
+removes them and refuses data that still looks wrong.
 
 
 --------------------------------------------------------------------------------
@@ -235,8 +236,7 @@ EMACrossConfig parameters:
   instruments        List of instrument IDs to trade.
                      e.g. ("GOLD.FXPRO", "#USNDAQ100.FXPRO")
 
-  bar_spec           Bar type string. Live: "15-MINUTE-LAST-EXTERNAL"
-                     Backtest: "1-HOUR-LAST-EXTERNAL"
+  bar_spec           Bar type string, e.g. "15-MINUTE-LAST-EXTERNAL"
 
   fast_ema_period    Period for the fast EMA. Default: 20
   slow_ema_period    Period for the slow EMA. Default: 50
@@ -252,7 +252,7 @@ EMACrossConfig parameters:
   max_total          Max simultaneous positions total. Default: 10
 
   enter_on_trend     If True, enter immediately after warmup if already
-                     trending. Default: False (True for live)
+                     trending. Default: False
 
   sl_atr_mult        Stop loss distance = this × ATR. Default: 2.0
                      Set to 0.0 to disable SL.
@@ -274,13 +274,18 @@ EMACrossConfig parameters:
 
   run_live.py               Start live trading
   run_backtest.py           Run backtest on historical data
-  pull_h1.py                Download H1 bars from MT5 terminal
-  build_catalog.py          Convert downloaded bars to Parquet catalog
+  live_settings.py          Markets, risk and strategy settings of the live bots
+  backtest_engine.py        Broker, costs and account for all backtests
+  run_backtest_short.py     Backtest of the short bot (run_live_short.py)
+  pull_history.py           Download H1 or M15 bars from MT5 terminal
+  price_history.py          Cleaning and checking of downloaded bars
+  build_catalog_multi.py    Clean downloaded bars and build the Parquet catalog
   check_symbols.py          Verify exact FxPro symbol names
   check_live.py             Quick check that live connection works
 
   strategy/
     ema_cross.py            The strategy itself (EMACross + EMACrossConfig)
+    order_safety.py         Retries of refused closes, position counting
 
   adapters/mt5/
     data.py                 MT5DataClient — receives bar and tick data
@@ -290,7 +295,7 @@ EMACrossConfig parameters:
     config.py               MT5DataClientConfig
     exec_config.py          MT5ExecClientConfig
 
-  catalog/                  Parquet data files for backtesting
+  catalog_multi/            Parquet data files for backtesting
   .env                      MT5 login credentials (not in git)
 
 
@@ -313,6 +318,11 @@ Run:
 
 Stop:
   Ctrl+C  — the strategy will close all open positions on shutdown
+            (CLOSE_ON_STOP in live_settings.py)
+
+After a crash or restart the bot picks up its own open trades again. It knows them by
+their MT5 magic number, so trades opened by hand, or by a version from before December
+2026, are left alone: close those yourself.
 
 
 --------------------------------------------------------------------------------
@@ -324,6 +334,7 @@ Stop:
   Account currency : JPY
   Margin mode : Retail Hedging (each trade is its own position)
   Venue name in code : FXPRO
+  Clock : MT5 times are UTC+2, UTC+3 in EU summer time (adapters/broker_time.py)
 
 
 ================================================================================

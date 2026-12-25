@@ -1,21 +1,26 @@
 """
-Pull H1 history for all 6 live instruments from MT5 into per-symbol CSVs.
+Pull price history for all 6 live instruments from MT5 into data_<timeframe>/<symbol>.csv.
 
-New/standalone: does not touch pull_h1.py (GOLD-only) or the existing catalog.
-Writes to data_h1/<symbol>.csv. Read-only on MT5 (copy_rates), safe to run
-while the live bot is running.
+The files hold exactly what MT5 returned: broker time, faults included.
+build_catalog_multi.py cleans them; this script only reports what it will find.
+Read-only on MT5 (copy_rates), safe to run while the live bot is running.
 
 Run:
-    .venv\\Scripts\\python pull_all_h1.py
+    .venv\\Scripts\\python pull_history.py                  # H1
+    .venv\\Scripts\\python pull_history.py --timeframe M15  # the bars the live bot uses
 """
 
 from __future__ import annotations
 
+import argparse
 import os
 from pathlib import Path
 
 import MetaTrader5 as mt5
 import pandas as pd
+
+from live_settings import SYMBOLS
+from price_history import TIMEFRAMES, check, clean
 
 _ROOT = Path(__file__).resolve().parent
 _ENV = _ROOT / ".env"
@@ -27,15 +32,33 @@ if _ENV.exists():
             if _v:
                 os.environ.setdefault(_k.strip(), _v.strip())
 
-SYMBOLS = ("GOLD", "#USNDAQ100", "#USSPX500", "WTI", "BITCOIN", "#Japan225")
-OUT_DIR = _ROOT / "data_h1"
+MAX_BARS = 400_000
 
 
 def _safe(sym: str) -> str:
     return sym.replace("#", "")
 
 
+def _copy_rates(sym: str, mt5_timeframe: int):
+    """Closed bars only (position 0 is still forming), as far back as MT5 has them."""
+    count = MAX_BARS
+    while count >= 1000:
+        # MT5 returns nothing at all when asked for more than the terminal's
+        # "Max bars in chart" setting allows, so ask for less until it answers.
+        rates = mt5.copy_rates_from_pos(sym, mt5_timeframe, 1, count)
+        if rates is not None and len(rates) > 0:
+            return rates
+        count //= 2
+    return None
+
+
 def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--timeframe", choices=TIMEFRAMES, default="H1")
+    timeframe = ap.parse_args().timeframe
+    mt5_timeframe = getattr(mt5, f"TIMEFRAME_{timeframe}")
+    out_dir = _ROOT / f"data_{timeframe.lower()}"
+
     kw: dict = {}
     if os.environ.get("MT5_TERMINAL_PATH"):
         kw["path"] = os.environ["MT5_TERMINAL_PATH"]
@@ -48,13 +71,13 @@ def main() -> None:
     if not mt5.initialize(**kw):
         raise RuntimeError(f"mt5.initialize() failed: {mt5.last_error()}")
 
-    OUT_DIR.mkdir(exist_ok=True)
+    out_dir.mkdir(exist_ok=True)
     try:
         for sym in SYMBOLS:
             if not mt5.symbol_select(sym, True):
                 print(f"{sym:<12} SELECT FAILED: {mt5.last_error()}")
                 continue
-            rates = mt5.copy_rates_from_pos(sym, mt5.TIMEFRAME_H1, 0, 200_000)
+            rates = _copy_rates(sym, mt5_timeframe)
             if rates is None or len(rates) == 0:
                 print(f"{sym:<12} NO DATA: {mt5.last_error()}")
                 continue
@@ -62,10 +85,16 @@ def main() -> None:
             df["time"] = pd.to_datetime(df["time"], unit="s", utc=True)
             df = df.rename(columns={"tick_volume": "volume"})
             df = df[["time", "open", "high", "low", "close", "volume"]]
-            out = OUT_DIR / f"{_safe(sym)}_h1.csv"
+            out = out_dir / f"{_safe(sym)}_{timeframe.lower()}.csv"
             df.to_csv(out, index=False)
             print(f"{sym:<12} {len(df):>7,} bars  "
                   f"{df['time'].iloc[0]:%Y-%m-%d} .. {df['time'].iloc[-1]:%Y-%m-%d}  -> {out.name}")
+            try:
+                cleaned, note = clean(df, timeframe)
+                check(cleaned, timeframe)
+                print(f"{'':<12} after cleaning: {note}")
+            except ValueError as exc:
+                print(f"{'':<12} NOT USABLE: {exc}")
     finally:
         mt5.shutdown()
 
