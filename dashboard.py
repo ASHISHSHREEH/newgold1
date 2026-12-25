@@ -53,6 +53,8 @@ from flask import (
     url_for,
 )
 
+from adapters.broker_time import broker_to_utc
+
 _BASE      = Path(__file__).parent
 DB_PATH    = _BASE / "data" / "trading_mt5.db"
 STATE_PATH = _BASE / "data" / "live_state.json"
@@ -325,14 +327,12 @@ def _sync_mt5_closed_trades(force: bool = False) -> None:
         return
 
     _last_mt5_sync_ts = now_mono
-    # FxPro MT5 server clock is UTC+2 (7200s ahead of UTC)
-    server_offset_sec = 7200
 
     # Find initial deposit timestamp of the active MT5 account
     balance_deals = [d for d in deals if getattr(d, "type", -1) == 2 and getattr(d, "time", 0) > 0]
     acct_start_iso = None
     if balance_deals:
-        earliest_dep_utc = min(int(d.time) - server_offset_sec for d in balance_deals)
+        earliest_dep_utc = min(broker_to_utc(int(d.time)) for d in balance_deals)
         acct_start_iso = datetime.fromtimestamp(earliest_dep_utc, tz=timezone.utc).isoformat()
 
     by_pos: dict[str, list] = {}
@@ -375,8 +375,8 @@ def _sync_mt5_closed_trades(force: bool = False) -> None:
                 last_out = max(out_deals, key=lambda x: x.time)
                 first_in = min(in_deals, key=lambda x: x.time) if in_deals else last_out
 
-                close_utc_ts = int(last_out.time) - server_offset_sec
-                open_utc_ts  = int(first_in.time) - server_offset_sec
+                close_utc_ts = broker_to_utc(int(last_out.time))
+                open_utc_ts  = broker_to_utc(int(first_in.time))
                 close_iso = datetime.fromtimestamp(close_utc_ts, tz=timezone.utc).isoformat()
                 open_iso  = datetime.fromtimestamp(open_utc_ts, tz=timezone.utc).isoformat()
 
@@ -679,7 +679,7 @@ def _live() -> dict:
                             "profit": round(float(mp.profit) + swap_val, 2),
                             "sl": round(sl_val, dec) if sl_val is not None else None,
                             "tp": round(tp_val, dec) if tp_val is not None else None,
-                            "open_time_unix": int(mp.time) if getattr(mp, "time", None) else None,
+                            "open_time_unix": int(broker_to_utc(int(mp.time))) if getattr(mp, "time", None) else None,
                         })
                     state["open_positions"] = merged_pos
 
@@ -738,11 +738,9 @@ def _enrich_positions(positions: list[dict]) -> list[dict]:
             direction = (item.get("direction") or "BUY").upper()
             sign  = 1.0 if direction == "BUY" else -1.0
 
-            raw_profit = item.get("profit")
-            if raw_profit is not None and float(raw_profit) != 0.0:
-                profit = round(float(raw_profit), 2)
-            else:
-                profit = round(sign * (cur - entry) * vol, 2)
+            # MT5's figure in account currency; price move × lots would ignore the
+            # contract size and the exchange rate.
+            profit = round(float(item.get("profit") or 0.0), 2)
             item["profit"] = profit
 
             move = sign * (cur - entry)
@@ -1455,11 +1453,15 @@ def api_bars():
                     ema20_out = e20_all[-count:]
                     ema50_out = e50_all[-count:]
                     for r in slice_rates:
-                        dt_lbl = datetime.fromtimestamp(int(r["time"]), tz=timezone.utc).strftime(
+                        dt_lbl = datetime.fromtimestamp(
+                            # Daily bars keep the broker's date
+                            broker_to_utc(int(r["time"])) if tf_str != "D" else int(r["time"]),
+                            tz=timezone.utc,
+                        ).strftime(
                             "%m-%d %H:%M" if tf_str != "D" else "%Y-%m-%d"
                         )
                         bars_out.append({
-                            "ts": int(r["time"]),
+                            "ts": int(broker_to_utc(int(r["time"]))),
                             "time": dt_lbl,
                             "open": round(float(r["open"]), dec),
                             "high": round(float(r["high"]), dec),
