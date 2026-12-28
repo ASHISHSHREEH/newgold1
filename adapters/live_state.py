@@ -11,6 +11,14 @@ import json
 # msgbus endpoint: send {"ticket": int, "sl": float | None, "tp": float | None}
 MODIFY_SLTP_ENDPOINT = "MT5.modify_sltp"
 
+# msgbus topic, once per order that opened or closed (part of) a trade:
+# {"ticket": str, "leg": "entry" | "exit", "spread": float | None, "slippage": float}
+# In price units. Slippage above 0 means a worse price than expected.
+EXECUTION_COST_TOPIC = "mt5.execution_cost"
+
+# msgbus topic, once per poll: {ticket: {"sl", "tp", "profit", "set_by_bot"}} of open trades
+POSITION_STATES_TOPIC = "mt5.position_states"
+
 # {"equity", "day_pnl"} in account currency; day_pnl counts open trades too.
 ACCOUNT_KEY = "mt5.account"
 

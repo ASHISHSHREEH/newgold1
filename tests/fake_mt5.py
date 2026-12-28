@@ -42,6 +42,8 @@ class FakeMT5(types.ModuleType):
         self.lose_replies = 0    # execute this many orders but answer "timeout"
         self.no_history = 0      # answer this many price-history requests with nothing
         self.partial = None      # fill only this many lots of the next order
+        self.spread = 0.0        # ask minus bid
+        self.slip = 0.0          # fill the next order this much worse than quoted
         self.close_attempts = 0
         self.balance = 100_000.0
         self.next_ticket = 1000
@@ -65,7 +67,7 @@ class FakeMT5(types.ModuleType):
         if symbol not in self.closes:
             return None
         p = self.price(symbol)
-        return NS(bid=p, ask=p, time_msc=int(time.time() * 1000))
+        return NS(bid=p, ask=p + self.spread, time_msc=int(time.time() * 1000))
 
     def copy_rates_from_pos(self, symbol, _tf, start, count):
         with self.lock:
@@ -79,6 +81,10 @@ class FakeMT5(types.ModuleType):
                 for i, c in enumerate(closes)]
         end = len(rows) - (start - 1)
         return rows[max(0, end - count):end] or None
+
+    def copy_rates_from(self, symbol, tf, date_from, count):
+        rows = self.copy_rates_from_pos(symbol, tf, 1, 100_000) or []
+        return [r for r in rows if r["time"] <= date_from][-count:] or None
 
     def positions_get(self, ticket=None, **_kw):
         return tuple(p for p in self.positions.values() if ticket in (None, p.ticket))
@@ -126,7 +132,10 @@ class FakeMT5(types.ModuleType):
                 p = self.positions[req["position"]]
                 p.sl, p.tp = req.get("sl", 0.0), req.get("tp", 0.0)
                 return NS(retcode=self.TRADE_RETCODE_DONE, comment="ok")
+            is_buy = req["type"] == self.ORDER_TYPE_BUY
             price, vol, ticket = self.price(req["symbol"]), req["volume"], req.get("position")
+            price += self.spread + self.slip if is_buy else -self.slip
+            self.slip = 0.0
             done = self.TRADE_RETCODE_DONE
             if self.partial is not None:
                 vol, self.partial, done = self.partial, None, self.TRADE_RETCODE_DONE_PARTIAL
