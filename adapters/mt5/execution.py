@@ -32,6 +32,7 @@ The worker passes it as position= in order_send.
 """
 
 import asyncio
+import math
 import queue
 import threading
 import time
@@ -100,6 +101,11 @@ from adapters.mt5.exec_config import MT5ExecClientConfig
 # How long to look for a fill after an unclear reply before calling it rejected.
 _CONFIRM_SECS = 10.0
 
+# FxPro refuses a stop that is too close to the price (10016), but reports a minimum
+# distance of 0, so it cannot be checked beforehand. A refused entry is sent again with
+# the stop this many times as far away, and with fewer lots so the loss stays the same.
+_WIDER_STOPS = (1.25, 1.5, 2.0)
+
 # Replies that leave open whether the order was executed.
 _UNCLEAR_RETCODES = frozenset({
     10008,  # PLACED: accepted, fill not reported yet
@@ -127,6 +133,8 @@ class OrderResult:
     error: str = ""
     quote: tuple[float, float] | None = None  # bid and ask just before the order was sent
     deal_reason: int | None = None            # set if the closing deal was looked up in MT5
+    retcode: int | None = None                # MT5's reply to an order that was refused
+    levels: tuple = (None, None)              # SL and TP the order was sent with
 
 
 class MT5ExecutionClient(LiveExecutionClient):
@@ -281,6 +289,12 @@ class MT5ExecutionClient(LiveExecutionClient):
             venue_order_id=venue_order_id,
             ts_event=self._clock.timestamp_ns(),
         )
+
+        if mt5_close_ticket is None:
+            # The strategy reads this when the fill arrives: the stop may be wider than it asked.
+            sl, tp = result.levels
+            write_state(self._cache, position_key(result.position_ticket),
+                        {"sl": sl, "tp": tp, "profit": 0.0, "set_by_bot": True})
 
         symbol = command.order.instrument_id.symbol.value
         price_prec = self._config.price_precisions.get(symbol, 2)
@@ -730,7 +744,61 @@ class MT5ExecutionClient(LiveExecutionClient):
             request["position"] = close_ticket  # hedging: close exactly this position
 
         result = self._execute(request, order, close_ticket)
-        return replace(result, quote=(tick.bid, tick.ask))
+        if (
+            result.retcode == mt5.TRADE_RETCODE_INVALID_STOPS
+            and close_ticket is None
+            and "sl" in request
+        ):
+            result, tick = self._retry_with_wider_stop(request, order, result, tick)
+        return replace(
+            result, quote=(tick.bid, tick.ask), levels=(request.get("sl"), request.get("tp"))
+        )
+
+    def _retry_with_wider_stop(
+        self, request: dict[str, Any], order: Any, refused: OrderResult, tick: Any
+    ) -> tuple[OrderResult, Any]:
+        """Send a refused entry again with a wider stop and no more money at risk.
+
+        Changes request to what was sent last. Returns the result and the quote it had.
+        """
+        symbol = request["symbol"]
+        is_buy = order.side == OrderSide.BUY
+
+        def closing_price(quote: Any) -> float:  # MT5 measures stops from this side
+            return quote.bid if is_buy else quote.ask
+
+        price = closing_price(tick)
+        distance = price - request["sl"] if is_buy else request["sl"] - price
+        detail = f"SL {request['sl']} is {distance:.5g} from the price {price}"
+        info = mt5.symbol_info(symbol)
+        if distance <= 0 or info is None:
+            return replace(refused, error=f"{refused.error} ({detail})"), tick
+
+        lots = request["volume"]
+        for factor in _WIDER_STOPS:
+            steps = math.floor(lots / factor / info.volume_step + 1e-9)
+            volume = round(steps * info.volume_step, 8)
+            if volume < info.volume_min:
+                error = f"{refused.error} ({detail}; a wider stop needs less than the smallest lot)"
+                return replace(refused, error=error), tick
+            new_tick = mt5.symbol_info_tick(symbol)
+            if new_tick is None:
+                break
+            tick = new_tick
+            price = closing_price(tick)
+            stop = price - distance * factor if is_buy else price + distance * factor
+            request.update(
+                sl=round(stop, info.digits), volume=volume, price=tick.ask if is_buy else tick.bid
+            )
+            self._log.warning(
+                f"{order.client_order_id}: {refused.error} ({detail}) — "
+                f"trying SL {request['sl']} with {volume} lots"
+            )
+            result = self._execute(request, order, None)
+            if result.retcode != mt5.TRADE_RETCODE_INVALID_STOPS:
+                return result, tick
+        error = f"{refused.error} ({detail}; wider stops were refused too)"
+        return replace(refused, error=error), tick
 
     def _execute(
         self, request: dict[str, Any], order: Any, close_ticket: int | None
@@ -761,7 +829,7 @@ class MT5ExecutionClient(LiveExecutionClient):
         if maybe_filled:
             self._log.warning(f"{order.client_order_id}: {error} — checking the account")
         elif close_ticket is None or mt5.positions_get(ticket=close_ticket):
-            return OrderResult(error=error)
+            return OrderResult(error=error, retcode=retcode)
         # A refused close of a position that is gone was closed by someone else,
         # usually the broker's own stop, so look for that closing deal as well.
         deadline = time.monotonic() + (_CONFIRM_SECS if maybe_filled else 1.0)
