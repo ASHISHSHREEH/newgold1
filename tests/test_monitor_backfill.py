@@ -44,3 +44,20 @@ def test_backfill(tmp_path, monkeypatch):
     assert rows["1"]["rr_ratio"] == 1.5
     assert rows["2"]["close_time"] is None
     assert rows["3"]["close_time"] is None
+
+
+def test_state_file_is_written_while_another_program_reads_it(tmp_path, monkeypatch):
+    source, target = tmp_path / "new", tmp_path / "state.json"
+    source.write_text("new")
+    target.write_text("old")
+    real, refusals = monitor_actor.Path.replace, [1, 1]
+
+    def replace(self, to):
+        if refusals:
+            refusals.pop()
+            raise PermissionError(5, "Access is denied")  # what Windows answers
+        return real(self, to)
+
+    monkeypatch.setattr(monitor_actor.Path, "replace", replace)
+    monitor_actor._replace_file(source, target)
+    assert target.read_text() == "new"
