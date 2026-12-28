@@ -108,6 +108,39 @@ def scenario_external_close(fake, _node):
     return {"own_closes": fake.close_attempts}
 
 
+def setup_costs(fake):
+    fake.spread, fake.slip = 0.4, 0.2
+
+
+def scenario_costs(fake, _node):
+    """A trade whose stop is moved by the bot, then by hand, and then hit at the broker."""
+    open_by_cross(fake)
+    ticket = next(iter(fake.positions))
+    start = stop_of(fake, ticket)
+    fake.closes["GOLD"].append(2700.0)
+    assert wait_for(lambda: stop_of(fake, ticket) > 2600.0, 8), "the bot should trail the stop"
+    trailed = stop_of(fake, ticket)
+    time.sleep(1.5)
+    fake.positions[ticket].sl = 2640.0
+    time.sleep(1.5)
+    fake.close_at_broker(ticket, 2639.5, fake.DEAL_REASON_SL)
+    time.sleep(2.5)
+    return {"start": start, "trailed": trailed}
+
+
+def setup_bot_exit_costs(fake):
+    fake.spread, fake.lose_replies = 0.4, 1
+
+
+def scenario_bot_exit_costs(fake, _node):
+    open_by_cross(fake)
+    fake.slip = 0.3
+    fake.closes["GOLD"].append(1500.0)
+    closed = wait_for(lambda: not fake.positions, 15)
+    time.sleep(1.5)
+    return {"closed": closed}
+
+
 def scenario_lost_replies(fake, _node):
     fake.lose_replies = 1
     open_by_cross(fake)
@@ -317,6 +350,42 @@ def test_closes_outside_the_bot_are_recorded(tmp_path):
     assert len(trades) == 1
     assert trades[0]["exit_reason"] == "SL"
     assert 2500.0 < trades[0]["exit_price"] < 2550.0  # average of both closes
+
+
+def rows(tmp_path: Path, table: str) -> list[dict]:
+    import sqlite3
+    conn = sqlite3.connect(tmp_path / "trading_mt5.db")
+    conn.row_factory = sqlite3.Row
+    out = [dict(r) for r in conn.execute(f"SELECT * FROM {table}")]
+    conn.close()
+    return out
+
+
+def test_costs_and_stop_moves_are_recorded(tmp_path):
+    result, trades = run("costs", tmp_path)
+    ticket = trades[0]["ticket"]
+    assert trades[0]["entry_price"] == 2600.6
+    assert rows(tmp_path, "trade_costs") == [{
+        "ticket": ticket, "spread_entry": 0.4, "slippage_entry": 0.2,
+        "spread_exit": None, "slippage_exit": 0.5,  # the stop was at 2640
+    }]
+    moves = rows(tmp_path, "stop_moves")
+    assert {m["ticket"] for m in moves} == {ticket}
+    assert moves[0]["source"] == "start"
+    # The first bot row can move the stop from the signal price to the real fill price.
+    assert result["start"] in [m["sl"] for m in moves[:2]]
+    assert [(m["sl"], m["source"]) for m in moves[-2:]] == [
+        (result["trailed"], "bot"), (2640.0, "other")]
+    assert round(trades[0]["sl"], 2) == result["start"]  # R is still based on the starting stop
+
+
+def test_costs_of_a_close_by_the_bot_and_after_a_lost_reply(tmp_path):
+    result, _ = run("bot_exit_costs", tmp_path)
+    assert result["closed"]
+    cost, = rows(tmp_path, "trade_costs")
+    del cost["ticket"]
+    assert cost == {"spread_entry": 0.4, "slippage_entry": 0.0,
+                    "spread_exit": 0.4, "slippage_exit": 0.3}
 
 
 def test_lost_replies_are_checked_against_the_account(tmp_path):

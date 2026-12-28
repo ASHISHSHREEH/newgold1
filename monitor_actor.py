@@ -6,7 +6,7 @@ Subscribes directly on the message bus for position events (topic "events.positi
 so it works independently of the strategy's on_position_* callbacks.
 
 Data dir (relative to this file): data/
-  data/trading_mt5.db   — SQLite, tables: sessions, trades
+  data/trading_mt5.db   — SQLite, tables: sessions, trades, trade_costs, stop_moves
   data/live_state.json  — refreshed on every bar
 """
 from __future__ import annotations
@@ -26,7 +26,13 @@ from nautilus_trader.model.events import PositionClosed, PositionOpened
 from nautilus_trader.model.identifiers import InstrumentId, Venue
 
 import monitor_shared
-from adapters.live_state import ACCOUNT_KEY, position_key, read_state
+from adapters.live_state import (
+    ACCOUNT_KEY,
+    EXECUTION_COST_TOPIC,
+    POSITION_STATES_TOPIC,
+    position_key,
+    read_state,
+)
 from adapters.broker_time import broker_to_utc
 from adapters.mt5.instrument import PRICE_PRECISIONS
 
@@ -61,6 +67,7 @@ class MonitorActor(Actor):
         self._last_state_write_ts: float = 0.0
         self._bar_buffer: list[dict] = []
         self._bar_file_counter = 0
+        self._last_levels: dict[str, tuple] = {}  # ticket → SL/TP in the last stop_moves row
 
     # ── Lifecycle ──────────────────────────────────────────────────────────────
 
@@ -80,6 +87,8 @@ class MonitorActor(Actor):
             topic="events.position.*",
             handler=self._handle_position_event,
         )
+        self._msgbus.subscribe(topic=EXECUTION_COST_TOPIC, handler=self._on_execution_cost)
+        self._msgbus.subscribe(topic=POSITION_STATES_TOPIC, handler=self._on_position_states)
 
         # Subscribe to bars and live quote ticks so live_state.json streams real-time prices & scanner data
         for iid in self._iids:
@@ -122,6 +131,8 @@ class MonitorActor(Actor):
             topic="events.position.*",
             handler=self._handle_position_event,
         )
+        self._msgbus.unsubscribe(topic=EXECUTION_COST_TOPIC, handler=self._on_execution_cost)
+        self._msgbus.unsubscribe(topic=POSITION_STATES_TOPIC, handler=self._on_position_states)
 
     # ── Position event dispatcher (msgbus handler) ─────────────────────────────
 
@@ -215,6 +226,37 @@ class MonitorActor(Actor):
             f"MONITOR closed  {pid}  reason={reason}  profit={profit}  rr={rr}"
         )
         self._write_live_state()
+
+    # ── Trading costs and stop moves (reported by the MT5 execution client) ────
+
+    def _on_execution_cost(self, msg: dict) -> None:
+        leg = "entry" if msg["leg"] == "entry" else "exit"
+        self._db_exec(
+            f"INSERT INTO trade_costs (ticket, spread_{leg}, slippage_{leg}) VALUES (?,?,?) "
+            f"ON CONFLICT(ticket) DO UPDATE SET "
+            f"spread_{leg}=excluded.spread_{leg}, slippage_{leg}=excluded.slippage_{leg}",
+            (msg["ticket"], msg["spread"], msg["slippage"]),
+        )
+
+    def _on_position_states(self, states: dict[int, dict]) -> None:
+        """Save the broker's SL/TP of each open trade whenever they changed, whoever did it."""
+        for ticket, state in states.items():
+            pid = str(ticket)
+            levels = (state["sl"], state["tp"])
+            if pid not in self._last_levels:  # new trade, or the bot was restarted
+                rows = self._db_query(
+                    "SELECT sl, tp FROM stop_moves WHERE ticket=? ORDER BY id DESC LIMIT 1", (pid,)
+                )
+                self._last_levels[pid] = (rows[0]["sl"], rows[0]["tp"]) if rows else None
+            last = self._last_levels[pid]
+            if levels == last:
+                continue
+            source = "start" if last is None else "bot" if state["set_by_bot"] else "other"
+            self._db_exec(
+                "INSERT INTO stop_moves (ticket, moved_at, sl, tp, source) VALUES (?,?,?,?,?)",
+                (pid, datetime.now(timezone.utc).isoformat(), *levels, source),
+            )
+            self._last_levels[pid] = levels
 
     # ── Backfill closes this process never saw ─────────────────────────────────
 
@@ -494,6 +536,26 @@ class MonitorActor(Actor):
                     mfe          REAL,
                     duration_sec REAL
                 );
+                -- In price units. Slippage above 0 = a worse price than expected.
+                -- The exit is empty if a person closed the trade or the bot was off.
+                CREATE TABLE IF NOT EXISTS trade_costs (
+                    ticket         TEXT PRIMARY KEY,
+                    spread_entry   REAL,
+                    slippage_entry REAL,
+                    spread_exit    REAL,
+                    slippage_exit  REAL
+                );
+                -- SL/TP as set at the broker: one row at the start of a trade and one
+                -- per change. source: start, bot, other (dashboard or MT5 by hand)
+                CREATE TABLE IF NOT EXISTS stop_moves (
+                    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ticket   TEXT NOT NULL,
+                    moved_at TEXT NOT NULL,
+                    sl       REAL,
+                    tp       REAL,
+                    source   TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS stop_moves_ticket ON stop_moves (ticket);
             """)
             conn.commit()
         finally:
