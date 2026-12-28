@@ -53,7 +53,8 @@ from flask import (
     url_for,
 )
 
-from adapters.broker_time import broker_to_utc
+from adapters.broker_time import broker_to_utc, utc_to_broker
+from trade_costs import COST_COLUMNS, cost_r
 
 _BASE      = Path(__file__).parent
 DB_PATH    = _BASE / "data" / "trading_mt5.db"
@@ -1021,6 +1022,20 @@ def _compute_analytics() -> dict:
     mfe_mae_ratio = round(avg_mfe_r / avg_mae_r, 2) if avg_mae_r > 0 else 0.0
     edge_capture_pct = round(sum(win_mfe_captures) / len(win_mfe_captures), 1) if win_mfe_captures else 0.0
 
+    # What spread and slippage took from the trades they were measured on
+    costs = {c["ticket"]: c for c in _q("SELECT * FROM trade_costs")}
+    measured = []
+    for t in closed_trades:
+        risk_pts, true_rr = _calc_trade_risk_and_rr(t)
+        cost = cost_r(costs.get(t["ticket"], {}), risk_pts)
+        if cost is not None and true_rr is not None:
+            measured.append((cost, true_rr))
+    cost_summary = None
+    if measured:
+        avg_cost, avg_net = (sum(v) / len(measured) for v in zip(*measured))
+        cost_summary = {"n": len(measured), "cost": avg_cost, "net": avg_net,
+                        "gross": avg_net + avg_cost}
+
     # Long vs Short performance
     long_trades  = [t for t in closed_trades if (t.get("direction") or "").upper() == "BUY"]
     short_trades = [t for t in closed_trades if (t.get("direction") or "").upper() == "SELL"]
@@ -1296,6 +1311,7 @@ def _compute_analytics() -> dict:
         "worst_trade": worst_trade,
         "avg_hold_str": avg_hold_str,
         "avg_rr": avg_rr,
+        "cost_summary": cost_summary,
         "avg_mae_r": avg_mae_r,
         "avg_mfe_r": avg_mfe_r,
         "mfe_mae_ratio": mfe_mae_ratio,
@@ -1505,6 +1521,123 @@ def api_bars():
     })
 
 
+_TRADE_CHART_STEP = 900     # M15, the timeframe the bot trades
+_TRADE_CHART_CONTEXT = 50   # bars shown before the entry and after the exit
+
+
+def _mt5_trade_bars(symbol: str, start: float, end: float) -> list[dict]:
+    """M15 bars between two UTC times from the MT5 terminal; empty if it cannot be read."""
+    count = int((end - start) / _TRADE_CHART_STEP) + 1
+    with _mt5_lock:
+        if not _ensure_mt5():
+            return []
+        try:
+            rates = mt5.copy_rates_from(
+                symbol, mt5.TIMEFRAME_M15, int(utc_to_broker(end)), count
+            )
+        except Exception:
+            rates = None
+    return [
+        {"time": int(broker_to_utc(int(r["time"])))}
+        | {k: float(r[k]) for k in ("open", "high", "low", "close")}
+        for r in (rates if rates is not None else ())
+    ]
+
+
+def _archived_trade_bars(symbol: str, start: float, end: float) -> list[dict]:
+    """The same from the bars the bot saved itself in data/bars."""
+    from export_training_data import load_archive  # needs pandas, which is slow to load
+    bars = load_archive()
+    if bars is None:
+        return []
+    bars = bars[
+        (bars["symbol"] == symbol)
+        & bars["bar_type"].str.contains("-15-MINUTE-", regex=False)
+        & bars["opened"].between(start, end)
+    ]
+    out = bars[["open", "high", "low", "close"]].astype(float)
+    out.insert(0, "time", bars["opened"].astype(int))
+    return out.to_dict("records")
+
+
+def _ema(values: list[float], period: int) -> list[float]:
+    k = 2.0 / (period + 1)
+    out = []
+    for v in values:
+        out.append(v * k + out[-1] * (1.0 - k) if out else v)
+    return out
+
+
+def _trade_chart(trade: dict) -> dict:
+    """Bars around a closed trade, and the SL and TP in force at the end of each bar."""
+    opened = _parse_iso(trade["open_time"]).timestamp()
+    closed = _parse_iso(trade["close_time"]).timestamp()
+    # Days, not bars, so that a weekend next to the trade does not hide everything.
+    start, end = opened - 5 * 86400, closed + 4 * 86400
+
+    def bar_at(bars: list[dict], ts: float) -> int | None:
+        found = [i for i, b in enumerate(bars) if b["time"] <= ts < b["time"] + _TRADE_CHART_STEP]
+        return found[0] if found else None
+
+    for source in (_mt5_trade_bars, _archived_trade_bars):
+        bars = source(trade["symbol"], start, end)
+        first, last = bar_at(bars, opened), bar_at(bars, closed)
+        if first is not None and last is not None:
+            break
+    else:
+        return {"bars": []}
+
+    closes = [b["close"] for b in bars]
+    lo, hi = max(0, first - _TRADE_CHART_CONTEXT), last + _TRADE_CHART_CONTEXT + 1
+    times = [b["time"] for b in bars[lo:hi]]
+
+    levels = {"sl": trade["sl"], "tp": trade["tp"]}
+    moves = list(trade["stop_moves"])
+    lines: dict[str, list] = {"sl": [], "tp": []}
+    # One bar longer if the trade opened and closed in the same bar, so there is a line.
+    for b in bars[first:max(last, first + 1) + 1]:
+        while moves and moves[0]["ts"] < b["time"] + _TRADE_CHART_STEP:
+            move = moves.pop(0)
+            levels = {"sl": move["sl"], "tp": move["tp"]}
+        for name, line in lines.items():
+            line.append({"time": b["time"]} | ({"value": levels[name]} if levels[name] else {}))
+
+    return {
+        "bars": bars[lo:hi],
+        "ema20": [{"time": t, "value": v} for t, v in zip(times, _ema(closes, 20)[lo:hi])],
+        "ema50": [{"time": t, "value": v} for t, v in zip(times, _ema(closes, 50)[lo:hi])],
+        "entry_bar": bars[first]["time"],
+        "exit_bar": bars[last]["time"],
+        "sl_line": lines["sl"],
+        "tp_line": lines["tp"],
+    }
+
+
+@app.route("/api/trades/<ticket>/chart")
+def api_trade_chart(ticket: str):
+    """Everything needed to draw one closed trade and to list what it cost."""
+    trade = _qone("SELECT * FROM trades WHERE ticket = ? AND close_time IS NOT NULL", (ticket,))
+    if not trade:
+        return jsonify({"error": "This trade was not found, or it is still open"}), 404
+    sym = trade["symbol"]
+    risk_pts, true_rr = _calc_trade_risk_and_rr(trade)
+    costs = _qone("SELECT * FROM trade_costs WHERE ticket = ?", (ticket,))
+    trade["stop_moves"] = [
+        m | {"ts": _parse_iso(m["moved_at"]).timestamp()}
+        for m in _q("SELECT moved_at, sl, tp, source FROM stop_moves WHERE ticket = ? ORDER BY id",
+                    (ticket,))
+    ]
+    return jsonify({
+        "trade": trade | {
+            "friendly_name": FRIENDLY_NAMES.get(sym, sym),
+            "decimals": PRICE_DECIMALS.get(sym, 2),
+            "true_rr": true_rr,
+        },
+        "costs": {c: costs.get(c) for c in COST_COLUMNS} | {"cost_r": cost_r(costs, risk_pts)},
+        "chart": _trade_chart(trade),
+    })
+
+
 @app.route("/api/trades/csv")
 def export_trades_csv():
     rows = _q(
@@ -1514,6 +1647,7 @@ def export_trades_csv():
         "FROM trades WHERE close_time IS NOT NULL "
         "ORDER BY close_time DESC"
     )
+    costs = {c["ticket"]: c for c in _q("SELECT * FROM trade_costs")}
     buf = io.StringIO()
     writer = csv.writer(buf)
     writer.writerow([
@@ -1521,9 +1655,11 @@ def export_trades_csv():
         "entry_price", "exit_price", "sl", "tp", "lot_size",
         "profit", "exit_reason", "rr_ratio",
         "fast_ema", "slow_ema", "atr_entry", "mae", "mfe", "duration_sec",
+        *COST_COLUMNS, "cost_r",
     ])
     for r in rows:
-        _, true_rr = _calc_trade_risk_and_rr(r)
+        risk_pts, true_rr = _calc_trade_risk_and_rr(r)
+        cost = costs.get(r["ticket"], {})
         writer.writerow([
             r.get("ticket"), r.get("symbol"), r.get("direction"),
             r.get("open_time"), r.get("close_time"),
@@ -1533,6 +1669,7 @@ def export_trades_csv():
             true_rr if true_rr is not None else r.get("rr_ratio"),
             r.get("fast_ema"), r.get("slow_ema"), r.get("atr_entry"),
             r.get("mae"), r.get("mfe"), r.get("duration_sec"),
+            *(cost.get(c) for c in COST_COLUMNS), cost_r(cost, risk_pts),
         ])
     return Response(
         buf.getvalue(),
@@ -1600,11 +1737,12 @@ def api_position_modify():
         if res.retcode not in (mt5.TRADE_RETCODE_DONE, getattr(mt5, "TRADE_RETCODE_NO_CHANGES", 10025)):
             return jsonify({"ok": False, "error": f"MT5 rejected SL/TP ({res.retcode}): {res.comment}"}), 400
 
-    # Sync updated SL/TP into SQLite trades table
+    # The trades table holds the STARTING levels, which every R figure is based on. The
+    # bot saves this change in stop_moves; here only fill in a level the trade never had.
     try:
         with _db() as conn:
             conn.execute(
-                "UPDATE trades SET sl=?, tp=? WHERE ticket=?",
+                "UPDATE trades SET sl=COALESCE(sl, ?), tp=COALESCE(tp, ?) WHERE ticket=?",
                 (new_sl if new_sl > 0 else None, new_tp if new_tp > 0 else None, ticket_str),
             )
             conn.commit()
@@ -2400,6 +2538,14 @@ details.more-stats summary {
   border-radius: 16px; padding: 24px; width: 100%; max-width: 410px;
   box-shadow: var(--shadow);
 }
+.modal-card.trade-card { max-width: 940px; max-height: 92vh; overflow-y: auto; }
+.trade-chart { height: min(46vh, 420px); margin: 12px 0 8px; touch-action: none; }
+.trade-key { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12px; color: var(--text-sub); }
+.trade-key i { display: inline-block; width: 14px; height: 3px; border-radius: 2px; vertical-align: middle; margin-right: 5px; }
+.trade-facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(135px, 1fr)); gap: 8px; margin: 14px 0; }
+.trade-facts > div { background: var(--card-alt); border: 1px solid var(--border); border-radius: 10px; padding: 9px 11px; }
+.trade-moves { width: 100%; font-size: 13px; border-collapse: collapse; }
+.trade-moves th, .trade-moves td { text-align: left; padding: 5px 8px 5px 0; border-bottom: 1px solid var(--border); }
 
 /* ── Mobile Bottom Navigation Bar ── */
 .mobile-bottom-nav {
@@ -2664,6 +2810,20 @@ details.more-stats summary {
         <button type="submit" class="btn btn-restart">Confirm Restart</button>
       </div>
     </form>
+  </div>
+</div>
+
+<!-- ══ CLOSED TRADE CHART ══════════════════════════════════════════════════ -->
+<div class="modal-backdrop" id="tradeChartModal" onclick="if(event.target===this)closeTradeChart()">
+  <div class="modal-card trade-card" role="dialog" aria-labelledby="tradeChartTitle">
+    <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px">
+      <div>
+        <div style="font-size:18px;font-weight:800" id="tradeChartTitle"></div>
+        <div class="muted num" style="font-size:12.5px" id="tradeChartSub"></div>
+      </div>
+      <button type="button" class="btn" onclick="closeTradeChart()">Close</button>
+    </div>
+    <div id="tradeChartBody"></div>
   </div>
 </div>
 
@@ -3256,6 +3416,20 @@ details.more-stats summary {
   </div>
   {% endif %}
 
+  {% if cost_summary %}
+  <div class="card" style="margin-bottom:20px">
+    <div style="font-size:15px;font-weight:800">Trading costs (spread + slippage)</div>
+    <div class="num" style="font-size:14px;margin-top:6px">
+      Average result {{ "{:+.2f}".format(cost_summary.gross) }}R before costs
+      − {{ "{:.2f}".format(cost_summary.cost) }}R costs
+      = <strong class="{% if cost_summary.net >= 0 %}green{% else %}red{% endif %}">{{ "{:+.2f}".format(cost_summary.net) }}R</strong> per trade
+    </div>
+    <div class="muted" style="font-size:12px;margin-top:4px">
+      From {{ cost_summary.n }} trade{{ "" if cost_summary.n == 1 else "s" }} with measured costs{% if cost_summary.n < 100 %} · too few to judge yet, wait for about 100{% endif %}. Overnight swap is not included.
+    </div>
+  </div>
+  {% endif %}
+
   <div class="card" style="padding:0;overflow:hidden">
     {% if recent %}
     <div class="table-wrap">
@@ -3284,6 +3458,7 @@ details.more-stats summary {
             <td class="cell-market" data-label="Market">
               <div style="font-weight:800">{{ t.friendly_name }}</div>
               <div class="muted num" style="font-size:11.5px">{{ t.symbol }} · #{{ t.ticket }}</div>
+              <button type="button" class="btn" style="margin-top:6px;padding:4px 10px;font-size:12px" data-ticket="{{ t.ticket }}" onclick="openTradeChart(this.dataset.ticket)">📈 Chart</button>
             </td>
             <td data-label="Side / Lots">
               <span class="side-badge {% if t.direction=='BUY' %}side-buy{% else %}side-sell{% endif %}">{{ t.direction }}</span>
@@ -4172,6 +4347,7 @@ function refreshLiveState() {
       }
       // If a trade just closed, reload so charts, calendar, and closed ledger stay in sync
       if (d.total_trades != null && Number(d.total_trades) !== knownTotalTrades) {
+        if (document.getElementById('tradeChartModal').classList.contains('open')) return;  // later
         knownTotalTrades = Number(d.total_trades);
         window.location.reload();
         return;
@@ -4643,6 +4819,132 @@ function bulkClosePositions(filterMode) {
     .catch(e => showToast(String(e), true));
 }
 
+// ── Chart of one closed trade ─────────────────────────────────────────────
+let tradeChart = null;
+let tradeChartTicket = null;
+
+function closeTradeChart() {
+  document.getElementById('tradeChartModal').classList.remove('open');
+  tradeChartTicket = null;
+  if (tradeChart) { tradeChart.remove(); tradeChart = null; }
+}
+
+function openTradeChart(ticket) {
+  closeTradeChart();
+  tradeChartTicket = ticket;
+  const body = document.getElementById('tradeChartBody');
+  document.getElementById('tradeChartTitle').textContent = `Trade #${ticket}`;
+  document.getElementById('tradeChartSub').textContent = '';
+  body.innerHTML = '<div class="muted" style="padding:40px;text-align:center">Loading…</div>';
+  document.getElementById('tradeChartModal').classList.add('open');
+  fetch(`/api/trades/${encodeURIComponent(ticket)}/chart`)
+    .then(r => r.json())
+    .then(d => {
+      if (tradeChartTicket !== ticket) return;  // closed, or another trade was opened
+      if (d.error) throw new Error(d.error);
+      renderTradeDetails(d, body);
+    })
+    .catch(e => {
+      if (tradeChartTicket === ticket) body.innerHTML = `<div class="red" style="padding:30px">${esc(e.message)}</div>`;
+    });
+}
+
+function renderTradeDetails(d, body) {
+  const t = d.trade, c = d.costs, dec = t.decimals;
+  const px = v => v == null ? '—' : Number(v).toFixed(dec);
+  const signed = (v, n, unit = '') => v == null ? '—' : (v > 0 ? '+' : '') + Number(v).toFixed(n) + unit;
+  const when = iso => String(iso).slice(0, 19).replace('T', ' ');
+  document.getElementById('tradeChartTitle').textContent = `${t.direction} ${t.friendly_name} (#${t.ticket})`;
+  document.getElementById('tradeChartSub').textContent = `${when(t.open_time)} → ${when(t.close_time)} UTC`;
+
+  const fact = (label, value, cls = '') =>
+    `<div><div class="stat-mini-lbl">${label}</div><div class="num ${cls}" style="font-weight:800;margin-top:2px">${esc(value)}</div></div>`;
+  const slip = v => v == null ? 'not measured' : v > 0 ? `${px(v)} worse` : v < 0 ? `${px(-v)} better` : 'none';
+  const who = { start: 'Start', bot: 'Bot', other: 'By hand' };
+  const moves = t.stop_moves.map(m =>
+    `<tr><td class="num">${esc(when(m.moved_at))}</td><td class="num">${esc(px(m.sl))}</td>` +
+    `<td class="num">${esc(px(m.tp))}</td><td>${esc(who[m.source] || m.source)}</td></tr>`).join('');
+
+  const hasChart = d.chart.bars.length > 0 && window.LightweightCharts;
+  body.innerHTML = (hasChart ? `
+    <div class="trade-chart" id="tradeChartBox"></div>
+    <div class="trade-key">
+      <span><i style="background:#a855f7"></i>Entry to exit</span>
+      <span><i style="background:#ef4444"></i>SL</span>
+      <span><i style="background:#22c55e"></i>TP</span>
+      <span><i style="background:#38bdf8"></i>EMA 20</span>
+      <span><i style="background:#f59e0b"></i>EMA 50</span>
+      <span>15-minute bars, UTC</span>
+    </div>` : `
+    <div class="muted" style="padding:30px;text-align:center">${d.chart.bars.length
+      ? 'The chart library could not be loaded. Check the internet connection.'
+      : 'No price bars were found for this trade, in MT5 or in the bars the bot saved.'}</div>`) + `
+    <div class="trade-facts">
+      ${fact('Entry → Exit', `${px(t.entry_price)} → ${px(t.exit_price)}`)}
+      ${fact('Closed by', t.exit_reason || '—')}
+      ${fact('Profit (account currency)', signed(t.profit, 2), t.profit > 0 ? 'green' : t.profit < 0 ? 'red' : '')}
+      ${fact('Result', signed(t.true_rr, 2, 'R'), t.true_rr > 0 ? 'green' : t.true_rr < 0 ? 'red' : '')}
+      ${fact('Spread at entry', c.spread_entry == null ? 'not measured' : px(c.spread_entry))}
+      ${fact('Slippage at entry', slip(c.slippage_entry))}
+      ${fact('Slippage at exit', slip(c.slippage_exit))}
+      ${fact('Total cost', c.cost_r == null ? 'not measured' : Number(c.cost_r).toFixed(2) + 'R')}
+    </div>
+    <div style="font-weight:800;font-size:14px;margin-bottom:4px">SL and TP changes</div>
+    ${moves ? `<table class="trade-moves"><thead><tr><th>Time (UTC)</th><th>SL</th><th>TP</th><th>Set by</th></tr></thead><tbody>${moves}</tbody></table>`
+            : '<div class="muted" style="font-size:13px">Not recorded for this trade. The lines show the starting levels.</div>'}`;
+  if (hasChart) drawTradeChart(d.chart, t, document.getElementById('tradeChartBox'));
+}
+
+function drawTradeChart(c, t, box) {
+  const isLight = document.documentElement.getAttribute('data-theme') === 'light';
+  const LC = LightweightCharts;
+  const grid = { color: isLight ? 'rgba(148,163,184,0.2)' : 'rgba(148,163,184,0.1)' };
+  const border = isLight ? '#cbd5e1' : '#2e3f59';
+  tradeChart = LC.createChart(box, {
+    autoSize: true,
+    layout: {
+      background: { type: 'solid', color: isLight ? '#f8fafc' : '#151f32' },
+      textColor: isLight ? '#475569' : '#94a3b8',
+      fontSize: 11,
+    },
+    grid: { vertLines: grid, horzLines: grid },
+    crosshair: { mode: LC.CrosshairMode.Normal },
+    rightPriceScale: { borderColor: border },
+    timeScale: { borderColor: border, timeVisible: true, secondsVisible: false },
+  });
+  const priceFormat = { type: 'price', precision: t.decimals, minMove: Math.pow(10, -t.decimals) };
+  const line = (data, color, extra = {}) => {
+    const s = tradeChart.addLineSeries({
+      color, lineWidth: 2, priceFormat, priceLineVisible: false, lastValueVisible: false,
+      crosshairMarkerVisible: false, ...extra,
+    });
+    s.setData(data);
+    return s;
+  };
+  tradeChart.addCandlestickSeries({
+    upColor: '#22c55e', downColor: '#ef4444', borderVisible: false,
+    wickUpColor: '#22c55e', wickDownColor: '#ef4444', priceFormat,
+    priceLineVisible: false, lastValueVisible: false,
+  }).setData(c.bars);
+  line(c.ema20, '#38bdf8', { lineWidth: 1 });
+  line(c.ema50, '#f59e0b', { lineWidth: 1 });
+  line(c.sl_line, '#ef4444', { lineType: LC.LineType.WithSteps });
+  line(c.tp_line, '#22c55e', { lineType: LC.LineType.WithSteps });
+  if (c.exit_bar > c.entry_bar) {
+    line([{ time: c.entry_bar, value: t.entry_price }, { time: c.exit_bar, value: t.exit_price }],
+         '#a855f7', { lineStyle: LC.LineStyle.Dashed });
+  }
+  // A dot at the exact price; the labels sit on the candles so they do not overlap.
+  const dot = (time, value, text, above) => line([{ time, value }], '#a855f7').setMarkers([
+    { time, position: 'inBar', shape: 'circle', color: '#a855f7', size: 1 },
+    { time, position: above ? 'aboveBar' : 'belowBar', shape: above ? 'arrowDown' : 'arrowUp', color: '#a855f7', text },
+  ]);
+  const up = t.exit_price >= t.entry_price;
+  dot(c.entry_bar, t.entry_price, 'Entry', !up);
+  dot(c.exit_bar, t.exit_price, `Exit (${t.exit_reason || '—'})`, up);
+  tradeChart.timeScale().fitContent();
+}
+
 // ── Restart Password Modal, Phone Modal & Mobile Navigation ───────────────
 function openRestartModal() {
   const m = document.getElementById('restartModal');
@@ -4682,6 +4984,7 @@ document.addEventListener('keydown', e => {
   if (e.key === 'Escape') {
     closeRestartModal();
     closePhoneModal();
+    closeTradeChart();
     closeEditTradeModal();
     closeCloseTradeModal();
     closeLoginModal();

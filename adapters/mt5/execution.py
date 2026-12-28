@@ -35,7 +35,7 @@ import asyncio
 import queue
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from typing import Any
 
@@ -85,7 +85,15 @@ from nautilus_trader.model.identifiers import (
 )
 from nautilus_trader.model.objects import AccountBalance, Currency, Money, Price, Quantity
 
-from adapters.live_state import ACCOUNT_KEY, MODIFY_SLTP_ENDPOINT, position_key, write_state
+from adapters.live_state import (
+    ACCOUNT_KEY,
+    EXECUTION_COST_TOPIC,
+    MODIFY_SLTP_ENDPOINT,
+    POSITION_STATES_TOPIC,
+    position_key,
+    read_state,
+    write_state,
+)
 from adapters.broker_time import broker_ms_to_utc_ns, utc_to_broker
 from adapters.mt5.exec_config import MT5ExecClientConfig
 
@@ -117,6 +125,8 @@ class OrderResult:
     order_ticket: int = 0
     position_ticket: int = 0
     error: str = ""
+    quote: tuple[float, float] | None = None  # bid and ask just before the order was sent
+    deal_reason: int | None = None            # set if the closing deal was looked up in MT5
 
 
 class MT5ExecutionClient(LiveExecutionClient):
@@ -154,6 +164,7 @@ class MT5ExecutionClient(LiveExecutionClient):
         # Worker-thread state for the position watch.
         self._known: dict[int, float] | None = None  # ticket → volume; None before first look
         self._reported_deals: set[int] = set()       # closing deals already turned into fills
+        self._bot_levels: dict[int, tuple] = {}      # ticket → SL/TP this bot set last
         self._next_reconnect = 0.0
         self._next_account_check = 0.0
 
@@ -309,6 +320,44 @@ class MT5ExecutionClient(LiveExecutionClient):
         # Refresh account state after each fill
         self._req_queue.put_nowait(("account_async",))
 
+        # Last, so that a problem here can never hide a fill from the bot.
+        self._publish_order_cost(command.order.side, mt5_close_ticket is None, result)
+
+    # -------------------------------------------------------------------------
+    # Trading costs (recorded by the monitor)
+    # -------------------------------------------------------------------------
+
+    def _publish_order_cost(self, side: OrderSide, is_entry: bool, result: OrderResult) -> None:
+        price = sum(f.price * f.volume for f in result.fills) / sum(f.volume for f in result.fills)
+        ticket = result.position_ticket
+        if result.deal_reason in (None, mt5.DEAL_REASON_EXPERT):
+            bid, ask = result.quote
+            expected = ask if side == OrderSide.BUY else bid
+            self._publish_cost(ticket, is_entry, side, price, expected, ask - bid)
+        else:
+            self._publish_broker_exit_cost(ticket, side, price, result.deal_reason)
+
+    def _publish_broker_exit_cost(
+        self, ticket: int, side: OrderSide, price: float, reason: int
+    ) -> None:
+        """Compare a fill of the broker's own SL or TP with the level it was set at."""
+        name = {mt5.DEAL_REASON_SL: "sl", mt5.DEAL_REASON_TP: "tp"}.get(reason)
+        level = (read_state(self._cache, position_key(ticket)) or {}).get(name)
+        if level:  # nothing was expected of a close by hand
+            self._publish_cost(ticket, False, side, price, level, None)
+
+    def _publish_cost(
+        self, ticket: int, is_entry: bool, side: OrderSide,
+        price: float, expected: float, spread: float | None,
+    ) -> None:
+        slippage = price - expected if side == OrderSide.BUY else expected - price
+        self._msgbus.publish(EXECUTION_COST_TOPIC, {
+            "ticket": str(ticket),
+            "leg": "entry" if is_entry else "exit",
+            "spread": round(spread, 5) if spread is not None else None,
+            "slippage": round(slippage, 5),
+        })
+
     async def _cancel_order(self, command: CancelOrder) -> None:
         # MT5 market orders fill immediately; no open orders to cancel for this strategy
         self._log.warning(
@@ -419,6 +468,7 @@ class MT5ExecutionClient(LiveExecutionClient):
     def _publish_position_states(self, states: dict[int, dict]) -> None:
         for ticket, state in states.items():
             write_state(self._cache, position_key(ticket), state)
+        self._msgbus.publish(POSITION_STATES_TOPIC, states)
 
     def _report_late_position(self, p: Any) -> None:
         if self._cache.position(PositionId(str(p.ticket))) is not None:
@@ -436,6 +486,7 @@ class MT5ExecutionClient(LiveExecutionClient):
             f"Position {position_id} ({deal.symbol}): {deal.volume} lots closed outside "
             f"the bot at {deal.price}"
         )
+        side = OrderSide.SELL if position.is_long else OrderSide.BUY
         quantity = Quantity(deal.volume, self._config.size_precisions.get(deal.symbol, 2))
         ts = broker_ms_to_utc_ns(deal.time_msc)
         self._send_order_status_report(
@@ -444,7 +495,7 @@ class MT5ExecutionClient(LiveExecutionClient):
                 instrument_id=position.instrument_id,
                 venue_order_id=VenueOrderId(f"D{deal.ticket}"),
                 venue_position_id=position_id,
-                order_side=OrderSide.SELL if position.is_long else OrderSide.BUY,
+                order_side=side,
                 order_type=OrderType.MARKET,
                 time_in_force=TimeInForce.IOC,
                 order_status=OrderStatus.FILLED,
@@ -459,6 +510,7 @@ class MT5ExecutionClient(LiveExecutionClient):
             )
         )
         self._req_queue.put_nowait(("account_async",))
+        self._publish_broker_exit_cost(deal.position_id, side, deal.price, deal.reason)
 
     # -------------------------------------------------------------------------
     # Worker thread — the ONLY place mt5.* may be called
@@ -579,7 +631,12 @@ class MT5ExecutionClient(LiveExecutionClient):
 
     def _publish_states(self, own: dict[int, Any]) -> None:
         states = {
-            ticket: {"sl": p.sl or None, "tp": p.tp or None, "profit": round(p.profit + p.swap, 2)}
+            ticket: {
+                "sl": p.sl or None,
+                "tp": p.tp or None,
+                "profit": round(p.profit + p.swap, 2),
+                "set_by_bot": _levels(p.sl, p.tp) == self._bot_levels.get(ticket),
+            }
             for ticket, p in own.items()
         }
         if states:
@@ -672,6 +729,16 @@ class MT5ExecutionClient(LiveExecutionClient):
         if close_ticket is not None:
             request["position"] = close_ticket  # hedging: close exactly this position
 
+        result = self._execute(request, order, close_ticket)
+        return replace(result, quote=(tick.bid, tick.ask))
+
+    def _execute(
+        self, request: dict[str, Any], order: Any, close_ticket: int | None
+    ) -> OrderResult:
+        """Send the request and find out what it really did."""
+        symbol = request["symbol"]
+        is_buy = order.side == OrderSide.BUY
+
         reply = mt5.order_send(request)
         if reply is None:
             retcode, error = None, f"order_send returned None: {mt5.last_error()}"
@@ -727,7 +794,10 @@ class MT5ExecutionClient(LiveExecutionClient):
         volume = sum(d.volume for d in deals)
         self._set_known(ticket, self._known.get(ticket, 0.0) - volume)
         return OrderResult(
-            [Fill(d.ticket, d.price, d.volume) for d in deals], deals[-1].order or ticket, ticket
+            [Fill(d.ticket, d.price, d.volume) for d in deals],
+            deals[-1].order or ticket,
+            ticket,
+            deal_reason=deals[-1].reason,
         )
 
     def _send_sltp(self, position_ticket: int, sl: float | None, tp: float | None) -> tuple:
@@ -755,6 +825,8 @@ class MT5ExecutionClient(LiveExecutionClient):
         if result is None:
             return (False, -1, f"order_send(SLTP) returned None: {mt5.last_error()}")
         done = result.retcode in (mt5.TRADE_RETCODE_DONE, mt5.TRADE_RETCODE_NO_CHANGES)
+        if done:
+            self._bot_levels[position_ticket] = _levels(request["sl"], request["tp"])
         return (done, result.retcode, result.comment)
 
     def _query_account_state(self) -> tuple | None:
@@ -774,6 +846,10 @@ class MT5ExecutionClient(LiveExecutionClient):
     def _deferred_account_state(self, balances, ts) -> None:
         """Called on the event loop thread to publish updated account state."""
         self.generate_account_state(balances=balances, margins=[], reported=True, ts_event=ts)
+
+
+def _levels(sl: float | None, tp: float | None) -> tuple:
+    return round(sl or 0.0, 5), round(tp or 0.0, 5)
 
 
 def _resolve_future(fut: asyncio.Future, result: Any, exc: Exception | None) -> None:

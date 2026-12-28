@@ -2,7 +2,8 @@
 Export a clean ML training table from the live trading data.
 
 Sources (both written by MonitorActor):
-  data/trading_mt5.db   — `trades` table: entry features + outcomes per trade
+  data/trading_mt5.db   — `trades`: entry features + outcomes per trade,
+                          `trade_costs` and `stop_moves`: see monitor_actor.py
   data/bars/*.parquet   — every bar received, for pre-entry market context
 
 Output:
@@ -13,7 +14,8 @@ Each row = one CLOSED trade with:
   Features (known at entry): fast_ema, slow_ema, atr_entry, ema_gap, ema_gap_atr,
     hour, day_of_week, + pre-entry returns ret_1/ret_4/ret_8 (if bars available)
   Labels (known at exit): profit, is_win, ret, ret_r (R-multiple), mae, mfe,
-    mae_r, mfe_r, duration_min, exit_reason
+    mae_r, mfe_r, duration_min, exit_reason, spread_*, slippage_*, cost_r, stop_moves
+    (spread_entry and slippage_entry are only known once the order has filled)
 
 Run:
     .venv\\Scripts\\python export_training_data.py
@@ -26,6 +28,7 @@ from pathlib import Path
 import pandas as pd
 
 from adapters.broker_time import broker_to_utc
+from trade_costs import COST_COLUMNS, cost_r
 
 _DATA_DIR = Path(__file__).parent / "data"
 _DB_PATH = _DATA_DIR / "trading_mt5.db"
@@ -41,6 +44,14 @@ def load_trades() -> pd.DataFrame:
     conn = sqlite3.connect(str(_DB_PATH))
     try:
         df = pd.read_sql_query("SELECT * FROM trades", conn)
+        tables = {name for (name,) in conn.execute("SELECT name FROM sqlite_master")}
+        if "trade_costs" in tables:  # created when the bot first runs with cost recording
+            costs = pd.read_sql_query("SELECT * FROM trade_costs", conn)
+            moves = pd.read_sql_query(
+                "SELECT ticket, SUM(source != 'start') AS stop_moves FROM stop_moves GROUP BY ticket",
+                conn,
+            )
+            df = df.merge(costs, on="ticket", how="left").merge(moves, on="ticket", how="left")
     finally:
         conn.close()
     # Only closed trades have labels.
@@ -48,8 +59,8 @@ def load_trades() -> pd.DataFrame:
     return df
 
 
-def load_bars() -> pd.DataFrame | None:
-    """Load all archived bars, with pre-computed pre-entry returns per symbol."""
+def load_archive() -> pd.DataFrame | None:
+    """All archived bars. `opened` is the open time in UTC seconds, `dt` the close time."""
     if not _BARS_DIR.exists() or not any(_BARS_DIR.glob("*.parquet")):
         return None
     bars = pd.concat([pd.read_parquet(f) for f in _BARS_DIR.glob("*.parquet")], ignore_index=True)
@@ -63,13 +74,21 @@ def load_bars() -> pd.DataFrame | None:
     # Bars are stamped with their open. A trade may only see bars that have closed.
     step, unit = bars["bar_type"].str.extract(r"-(\d+)-(MINUTE|HOUR|DAY)-").T.values
     secs = pd.Series(step, dtype=float) * pd.Series(unit).map({"MINUTE": 60, "HOUR": 3600, "DAY": 86400})
+    bars["opened"] = opened
     bars["dt"] = pd.to_datetime(opened + secs, unit="s", utc=True)
     # De-dup (restarts re-request overlapping warmup bars) and order per symbol.
-    bars = (
+    return (
         bars.drop_duplicates(subset=["symbol", "dt"])
         .sort_values(["symbol", "dt"])
         .reset_index(drop=True)
     )
+
+
+def load_bars() -> pd.DataFrame | None:
+    """The archived bars, with pre-computed pre-entry returns per symbol."""
+    bars = load_archive()
+    if bars is None:
+        return None
     close = bars.groupby("symbol")["close"]
     bars["ret_1"] = close.pct_change(1)   # last bar's return
     bars["ret_4"] = close.pct_change(4)   # ~1h on M15
@@ -100,6 +119,11 @@ def add_trade_features(df: pd.DataFrame) -> pd.DataFrame:
     df["ret_r"] = (df["exit_price"] - df["entry_price"]) / risk      # realized R-multiple
     df["mae_r"] = df["mae"] / risk                                  # worst drawdown in R
     df["mfe_r"] = df["mfe"] / risk                                  # best excursion in R
+    if "spread_entry" in df:
+        rows = df[list(COST_COLUMNS)].astype(object).where(df[list(COST_COLUMNS)].notna(), None)
+        df["cost_r"] = [
+            cost_r(c, r if r > 0 else None) for c, r in zip(rows.to_dict("records"), risk)
+        ]
     df["duration_min"] = df["duration_sec"] / 60.0
     return df
 
