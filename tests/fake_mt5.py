@@ -35,6 +35,8 @@ class FakeMT5(types.ModuleType):
         for i, name in enumerate(names):
             setattr(self, f"TIMEFRAME_{name}", i)
         self.lock = threading.RLock()
+        self.min_stop = 0.0      # refuse an SL closer to the price than this (10016)
+        self.refused_stops = 0   # orders refused for that
         self.closes: dict[str, list[float]] = {}  # symbol → completed bar closes
         self.positions: dict[int, NS] = {}
         self.deals: list[NS] = []
@@ -126,8 +128,24 @@ class FakeMT5(types.ModuleType):
             ticket=ticket, symbol=symbol, type=0, volume=volume, price_open=price, price_current=price,
             sl=sl, tp=tp, profit=0.0, swap=0.0, comment="", magic=magic, time=int(t), time_msc=int(t * 1000))
 
+    def _stop_too_close(self, req):
+        sl = req.get("sl")
+        if not sl:
+            return False
+        if req["action"] == self.TRADE_ACTION_SLTP:
+            is_buy = self.positions[req["position"]].type == self.POSITION_TYPE_BUY
+        else:
+            is_buy = req["type"] == self.ORDER_TYPE_BUY
+        bid = self.price(req["symbol"])
+        distance = bid - sl if is_buy else sl - (bid + self.spread)
+        return distance < self.min_stop
+
     def _execute(self, req):
         with self.lock:
+            if self.min_stop and self._stop_too_close(req):
+                self.refused_stops += 1
+                return NS(retcode=self.TRADE_RETCODE_INVALID_STOPS, order=0, deal=0, price=0.0,
+                          volume=0.0, comment="Invalid stops")
             if req["action"] == self.TRADE_ACTION_SLTP:
                 p = self.positions[req["position"]]
                 p.sl, p.tp = req.get("sl", 0.0), req.get("tp", 0.0)

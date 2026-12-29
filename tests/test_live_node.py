@@ -207,6 +207,47 @@ def scenario_short_shutdown_refused(fake, _node):
     return {}
 
 
+def setup_stop_too_close(fake):
+    fake.min_stop = 90.0  # the bot wants its stop about 66 below the price
+
+
+def scenario_stop_too_close(fake, _node):
+    """The entry goes in with a wider stop; the bot still leaves at its own stop."""
+    open_by_cross(fake)
+    p = next(iter(fake.positions.values()))
+    opened = {"refused": fake.refused_stops, "volume": p.volume, "sl": p.sl}
+    fake.closes["GOLD"].append(2620.0)
+    time.sleep(3)
+    kept = p.sl
+    fake.closes["GOLD"].append(2520.0)  # past the bot's stop, not past the broker's
+    closed = wait_for(lambda: not fake.positions, 8)
+    time.sleep(1.5)
+    return {**opened, "kept": kept, "closed": closed}
+
+
+def setup_stop_never_accepted(fake):
+    fake.min_stop = 1000.0
+
+
+def scenario_stop_never_accepted(fake, _node):
+    time.sleep(2)
+    fake.closes["GOLD"].append(2600.0)
+    time.sleep(3)
+    return {"opened": len(fake.positions), "refused": fake.refused_stops}
+
+
+def setup_short_stop_too_close(fake):
+    fake.min_stop, fake.spread = 15.0, 0.4
+
+
+def scenario_short_stop_too_close(fake, _node):
+    time.sleep(2)
+    fake.closes["BITCOIN"].append(1900.0)
+    assert wait_for(lambda: fake.positions), "a breakdown should open a short"
+    p = next(iter(fake.positions.values()))
+    return {"refused": fake.refused_stops, "distance": p.sl - 1900.4}
+
+
 def setup_leave_open(_fake):
     import live_settings
     live_settings.LONG_PARAMS.update(manage_stop=False, close_on_stop=False)
@@ -424,6 +465,35 @@ def test_short_bot_retries_a_refused_close(tmp_path):
 def test_short_bot_retries_a_refused_shutdown_close(tmp_path):
     result = run_short("short_shutdown_refused", tmp_path)
     assert result["left_open"] == 0 and result["close_attempts"] == 3
+
+
+def test_refused_stop_is_widened_without_more_risk(tmp_path):
+    result, trades = run("stop_too_close", tmp_path)
+    log = (tmp_path / "log.txt").read_text(encoding="utf-8")
+    lots, stop = re.search(r"OrderInitialized\(.*quantity=([\d.]+),.*'SL:([\d.]+)'", log).groups()
+    wanted, placed = 2600.0 - float(stop), 2600.0 - result["sl"]
+    assert result["refused"] >= 2                      # as asked, and 1.25 times as far
+    assert round(placed / wanted, 2) == 1.5
+    assert result["volume"] * placed <= float(lots) * wanted
+    assert result["volume"] * placed > 0.9 * float(lots) * wanted
+    assert result["kept"] == result["sl"]
+    assert result["closed"]
+    assert [t["exit_reason"] for t in trades] == ["SL"]
+    assert "changed outside the bot" not in log
+    assert [m["source"] for m in rows(tmp_path, "stop_moves")] == ["start"]
+
+
+def test_entry_is_given_up_when_no_stop_is_accepted(tmp_path):
+    result, trades = run("stop_never_accepted", tmp_path)
+    assert (result["opened"], result["refused"], trades) == (0, 4, [])
+    log = (tmp_path / "log.txt").read_text(encoding="utf-8")
+    assert re.search(r"OrderRejected.*10016.*wider stops were refused too", log)
+
+
+def test_short_bot_widens_a_refused_stop(tmp_path):
+    result = run_short("short_stop_too_close", tmp_path)
+    assert result["refused"] >= 1
+    assert result["distance"] >= 15.0
 
 
 def test_trades_can_stay_open_on_shutdown(tmp_path):

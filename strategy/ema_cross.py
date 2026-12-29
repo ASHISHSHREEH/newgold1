@@ -203,7 +203,12 @@ class EMACross(OrderSafetyMixin, Strategy):
         self._pos_mae[pid] = 0.0
 
         # The broker got levels based on the signal bar; move them to the real fill.
-        self._broker_levels[pid] = self._entry_order_levels(event.opening_order_id)
+        # Its stop can be wider than the order asked, if the broker refused that one.
+        state = read_state(self.cache, position_key(pid))
+        self._broker_levels[pid] = (
+            (state["sl"], state["tp"]) if state
+            else self._entry_order_levels(event.opening_order_id)
+        )
         self._request_broker_levels(iid, pid)
 
         if _MONITOR:

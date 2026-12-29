@@ -43,6 +43,18 @@ _PID_NAME = "bot.pid"
 _BARS_DIR = _DATA_DIR / "bars"
 
 
+def _replace_file(source: Path, target: Path) -> None:
+    """Rename over target. Windows refuses that while another program, such as the
+    dashboard, is reading target, which takes milliseconds, so try again a few times."""
+    for _ in range(5):
+        try:
+            source.replace(target)
+            return
+        except PermissionError:
+            time.sleep(0.01)
+    source.replace(target)
+
+
 class MonitorActorConfig(ActorConfig, frozen=True):
     instruments: tuple[str, ...] = ()
     bar_spec: str = "15-MINUTE-LAST-EXTERNAL"
@@ -490,7 +502,7 @@ class MonitorActor(Actor):
         tmp = _DATA_DIR / (_STATE_NAME + ".tmp")
         try:
             tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
-            tmp.replace(_DATA_DIR / _STATE_NAME)
+            _replace_file(tmp, _DATA_DIR / _STATE_NAME)
         except Exception as exc:
             self._log.error(f"live_state write failed: {exc}")
 
