@@ -19,7 +19,8 @@ EXECUTION_COST_TOPIC = "mt5.execution_cost"
 # msgbus topic, once per poll: {ticket: {"sl", "tp", "profit", "set_by_bot"}} of open trades
 POSITION_STATES_TOPIC = "mt5.position_states"
 
-# {"equity", "day_pnl"} in account currency; day_pnl counts open trades too.
+# In account currency: {"equity", "day_start"} of the whole account, now and at broker
+# midnight, and "day_pnl" of this bot's own trades, open ones included.
 ACCOUNT_KEY = "mt5.account"
 
 

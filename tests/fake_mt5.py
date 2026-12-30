@@ -95,12 +95,12 @@ class FakeMT5(types.ModuleType):
         return tuple(d for d in self.deals if position in (None, d.position_id))
 
     def add_deal(self, position_id, entry, price, volume, profit=0.0, reason=3, broker_time=None,
-                 symbol="GOLD", type=0):
+                 symbol="GOLD", type=0, magic=0):
         t = broker_time if broker_time is not None else time.time() + BROKER_OFFSET
         self.next_ticket += 1
         d = NS(ticket=self.next_ticket, order=self.next_ticket, position_id=position_id, entry=entry,
                price=price, volume=volume, profit=profit, swap=0.0, commission=0.0, reason=reason,
-               time=int(t), time_msc=int(t * 1000), symbol=symbol, comment="", type=type)
+               time=int(t), time_msc=int(t * 1000), symbol=symbol, comment="", type=type, magic=magic)
         self.deals.append(d)
         return d
 
@@ -163,7 +163,8 @@ class FakeMT5(types.ModuleType):
                 self.add_position(ticket, req["symbol"], vol, price, req.get("sl", 0.0),
                                   req.get("tp", 0.0), req.get("magic", 0))
                 self.positions[ticket].type = req["type"]
-                deal = self.add_deal(ticket, 0, price, vol, symbol=req["symbol"], type=req["type"])
+                deal = self.add_deal(ticket, 0, price, vol, symbol=req["symbol"], type=req["type"],
+                                     magic=req.get("magic", 0))
                 return NS(retcode=done, order=ticket, deal=deal.ticket, price=price, volume=vol, comment="ok")
             self.close_attempts += 1
             if self.refuse_closes > 0:
