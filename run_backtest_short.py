@@ -1,6 +1,7 @@
 """
-Backtest the live short bot: same market, settings and limits as run_live_short.py
+Backtest the live short bot: same markets, settings and limits as run_live_short.py
 (from live_settings.py), with spread and overnight costs (see backtest_engine.py).
+Lots are fixed here and results are in R, so the daily loss limit is off.
 
 Run:
     .venv\\Scripts\\python run_backtest_short.py
@@ -18,7 +19,7 @@ from pathlib import Path
 import pandas as pd
 
 import backtest_engine
-from live_settings import SHORT_INSTRUMENT_ID, SHORT_PARAMS
+from live_settings import SHORT_PARAMS, SYMBOLS
 from strategy.multi_short import MultiShortConfig, MultiShortEMA
 
 
@@ -29,11 +30,9 @@ def main() -> None:
     ap.add_argument("--catalog", type=Path, default=backtest_engine.CATALOG_PATH)
     args = ap.parse_args()
 
-    symbol = SHORT_INSTRUMENT_ID.split(".")[0]
-    data = backtest_engine.load([symbol], "H1", args.catalog)
-    bot = backtest_engine.run(
-        MultiShortEMA, MultiShortConfig(**SHORT_PARAMS), data, "H1", args.start, args.end
-    )
+    data = backtest_engine.load(SYMBOLS, "H1", args.catalog)
+    config = MultiShortConfig(**{**SHORT_PARAMS, "daily_loss_pct": 0.0})
+    bot = backtest_engine.run(MultiShortEMA, config, data, "H1", args.start, args.end)
     if not bot.trades:
         print("No trades")
         return

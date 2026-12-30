@@ -554,16 +554,8 @@ class EMACross(OrderSafetyMixin, Strategy):
             )
             return
 
-        group = self.config.groups.get(str(iid))
-        if group is not None:
-            in_group = sum(
-                self._exposure(i)
-                for i in self._instrument_ids
-                if self.config.groups.get(str(i)) == group
-            )
-            if in_group >= self.config.max_per_group:
-                self._log.info(f"SKIP {iid}: {in_group} open in group '{group}'")
-                return
+        if self._group_full(iid):
+            return
 
         if self._daily_loss_reached():
             self._log.warning(f"SKIP {iid}: daily loss limit reached")

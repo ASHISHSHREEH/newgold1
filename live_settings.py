@@ -62,15 +62,16 @@ LONG_PARAMS = dict(
 )
 
 # ── Short bot (run_live_short.py) ─────────────────────────────────────────────
-# S4-on-crypto only. H1 is the timeframe the edge was validated on.
-SHORT_INSTRUMENT_ID = "BITCOIN.FXPRO"
+# S4 on all markets, to collect demo trades. It loses in the clean backtest
+# (docs/short_findings.md, section 9). A trade whose smallest lot risks more than
+# SHORT_RISK_PCT is skipped, which on a small account is most of GOLD.
 SHORT_BAR_SPEC = "1-HOUR-LAST-EXTERNAL"
 SHORT_RISK_PCT = 0.01   # share of equity one short may lose at its stop
 SHORT_DAILY_LOSS_PCT = 0.06  # the same daily limit for the short bot, counting only its own trades
 
 # Sizing is merged in at startup.
 SHORT_PARAMS = dict(
-    instruments=(SHORT_INSTRUMENT_ID,),
+    instruments=tuple(f"{sym}.FXPRO" for sym in SYMBOLS),
     bar_spec=SHORT_BAR_SPEC,
     oms_type="HEDGING",
     fast_ema_period=20,
@@ -78,7 +79,9 @@ SHORT_PARAMS = dict(
     atr_period=14,
     warmup_bars=200,
     max_per_instrument=2,
-    max_total=2,
+    max_total=6,           # at 1% each, all stops together lose about the daily limit
+    groups=GROUPS,
+    max_per_group=2,
     daily_loss_pct=SHORT_DAILY_LOSS_PCT,
     detectors=("S4",),
     donchian_period=20,

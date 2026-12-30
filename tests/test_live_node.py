@@ -284,6 +284,39 @@ setup_other_loss, scenario_other_loss = setup_short_own_loss, scenario_own_loss
 setup_short_other_loss, scenario_short_other_loss = setup_own_loss, scenario_short_own_loss
 
 
+FALL = [2000.0 - i / 10 for i in range(300)]  # small bars, so every market can be sold
+
+
+def setup_short_all_markets(fake):
+    for sym in ("GOLD", "WTI", "#USNDAQ100", "#USSPX500", "#Japan225"):
+        fake.closes[sym] = list(FALL)
+    probe = fake.order_calc_profit
+    # At 0.01 lot and a stop of 3 or more, gold would lose over 1,000 yen (1%).
+    fake.order_calc_profit = lambda *a: 100_000.0 if a[1] == "GOLD" else probe(*a)
+
+
+def scenario_short_all_markets(fake, _node):
+    """Every market breaks down at once: gold is too big, and the indices share 2 places."""
+    time.sleep(3)
+    for closes in fake.closes.values():
+        closes.append(1900.0)
+    time.sleep(5)
+    return {"sold": sorted(p.symbol for p in fake.positions.values()),
+            "sides": sorted({p.type for p in fake.positions.values()})}
+
+
+def setup_short_no_symbol_data(fake):
+    tick = fake.symbol_info_tick
+    fake.symbol_info_tick = lambda sym: None if sym == "BITCOIN" and not fake.trading else tick(sym)
+    fake.trading = False
+
+
+def scenario_short_no_symbol_data(fake, node):
+    """MT5 had no data for the market at startup, so its risk is unknown."""
+    fake.trading = True
+    return scenario_short_own_loss(fake, node)
+
+
 def setup_leave_open(_fake):
     import live_settings
     live_settings.LONG_PARAMS.update(manage_stop=False, close_on_stop=False)
@@ -544,6 +577,18 @@ def test_each_bot_stops_after_its_own_daily_loss_only(tmp_path):
     assert opened("other_loss", run) == 1
     assert opened("short_own_loss", run_short) == 0
     assert opened("short_other_loss", run_short) == 1
+
+
+def test_short_bot_sells_every_market_it_can_afford(tmp_path):
+    result = run_short("short_all_markets", tmp_path)
+    assert result["sides"] == [1]
+    indices = [s for s in result["sold"] if s.startswith("#")]
+    assert len(indices) == 2
+    assert [s for s in result["sold"] if s not in indices] == ["BITCOIN", "WTI"]
+
+
+def test_short_bot_does_not_sell_a_market_it_cannot_size(tmp_path):
+    assert run_short("short_no_symbol_data", tmp_path)["opened"] == 0
 
 
 def test_trades_can_stay_open_on_shutdown(tmp_path):
