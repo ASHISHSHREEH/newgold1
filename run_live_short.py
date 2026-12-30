@@ -16,14 +16,13 @@ the same demo account and terminal (watchdog.py --short starts both):
     collide with the long node ("TRADER-001");
   - HEDGING OMS, so a short coexists with any long on the same symbol;
   - its own magic number (20002), so neither bot touches the other's trades;
-  - reconciliation=False (the long node picks open trades up again, this one does
-    not) -> START FLAT. A short left open by a crash is no longer managed here, but
-    the stop and target MT5 holds for it still work;
+  - a short left open by a crash is picked up again at the next start, so it still
+    counts as the one open sell of its market;
   - NO MonitorActor attached, so it does NOT write to data/trading_mt5.db or
     data/live_state.json. The dashboard reads its trades from MT5 instead.
 
 Prerequisites: MT5 terminal open + logged into FxPro demo, Algo Trading enabled,
-.venv active, no shorts of this bot open.
+.venv active.
 
 Run:
     .venv\\Scripts\\python run_live_short.py
@@ -37,6 +36,7 @@ from __future__ import annotations
 import os
 import signal
 import sys
+import threading
 from pathlib import Path
 
 import MetaTrader5 as mt5
@@ -68,6 +68,8 @@ _MT5_LOGIN    = int(os.environ["MT5_LOGIN"]) if os.environ.get("MT5_LOGIN") else
 _MT5_PASSWORD = os.environ.get("MT5_PASSWORD") or None
 _MT5_SERVER   = os.environ.get("MT5_SERVER") or None
 _MT5_TERMINAL = os.environ.get("MT5_TERMINAL_PATH") or None
+
+STARTUP_DEADLINE_SECS = 120.0
 
 # -- Client configs --------------------------------------------------------------
 _MT5_COMMON = dict(
@@ -145,7 +147,10 @@ def build_node_config(sizing_kwargs: dict) -> TradingNodeConfig:
         trader_id="SHORT-001",   # distinct from the long node's TRADER-001
         logging=LoggingConfig(log_level="INFO"),
         data_engine=LiveDataEngineConfig(time_bars_timestamp_on_close=True),
-        exec_engine=LiveExecEngineConfig(reconciliation=False, inflight_check_interval_ms=0),
+        exec_engine=LiveExecEngineConfig(
+            reconciliation=True,  # pick up shorts that are already open in MT5
+            inflight_check_interval_ms=0,
+        ),
         data_clients={"MT5": DATA_CONFIG},
         exec_clients={"MT5": EXEC_CONFIG},
         strategies=[
@@ -178,6 +183,13 @@ def _install_shutdown_handlers() -> None:
                 pass
 
 
+def _exit_if_not_trading(node: TradingNode) -> None:
+    """Exit if startup failed, so the watchdog starts the bot again. Mirrors run_live.py."""
+    if not node.trader.is_running:
+        print("ERROR: the node did not start trading in time. Exiting.", flush=True)
+        os._exit(1)
+
+
 def main() -> None:
     probe_only = "--probe" in sys.argv
 
@@ -200,11 +212,16 @@ def main() -> None:
     # NOTE: intentionally NO MonitorActor here (keeps the long system's
     # dashboard DB/state untouched). This node runs headless via logs.
 
+    startup_check = threading.Timer(STARTUP_DEADLINE_SECS, _exit_if_not_trading, (node,))
+    startup_check.daemon = True
+    startup_check.start()
+
     try:
         node.run()
     except KeyboardInterrupt:
         print("\nStopping short trading node...")
     finally:
+        startup_check.cancel()
         node.stop()
         node.dispose()
 

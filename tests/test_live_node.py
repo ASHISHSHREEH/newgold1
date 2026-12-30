@@ -284,6 +284,44 @@ setup_other_loss, scenario_other_loss = setup_short_own_loss, scenario_own_loss
 setup_short_other_loss, scenario_short_other_loss = setup_own_loss, scenario_short_own_loss
 
 
+def scenario_short_one_per_market(fake, _node):
+    """Falls three times: the second must not open a sell, the third may, after a close."""
+    time.sleep(2)
+    fake.closes["BITCOIN"].append(1990.0)
+    assert wait_for(lambda: fake.positions), "a breakdown should open a short"
+    first = next(iter(fake.positions))
+    time.sleep(1.5)
+    fake.closes["BITCOIN"].append(1985.0)  # not at the target yet
+    time.sleep(3)
+    held = list(fake.positions)
+    fake.close_at_broker(first, 1985.0, fake.DEAL_REASON_SL)
+    time.sleep(2.5)
+    fake.closes["BITCOIN"].append(1980.0)
+    reopened = wait_for(lambda: fake.positions, 6)
+    return {"only_first": held == [first], "reopened": reopened}
+
+
+def setup_short_adopt(fake):
+    fake.add_position(601, symbol="BITCOIN", price=2010.0, sl=2100.0, tp=1950.0, magic=20002)
+    fake.positions[601].type = fake.POSITION_TYPE_SELL
+
+
+def scenario_short_adopt(fake, _node):
+    """A sell left by a crash blocks a second one, and is closed at its target."""
+    time.sleep(3)
+    fake.closes["BITCOIN"].append(1990.0)
+    time.sleep(3)
+    held = list(fake.positions)
+    fake.closes["BITCOIN"].append(1940.0)
+    return {"held": held, "closed": wait_for(lambda: 601 not in fake.positions, 8)}
+
+
+def setup_short_unreadable(fake):
+    import run_live_short
+    run_live_short.STARTUP_DEADLINE_SECS = 20.0
+    fake.positions_get = lambda **_kw: None
+
+
 FALL = [2000.0 - i / 10 for i in range(300)]  # small bars, so every market can be sold
 
 
@@ -585,6 +623,23 @@ def test_short_bot_sells_every_market_it_can_afford(tmp_path):
     indices = [s for s in result["sold"] if s.startswith("#")]
     assert len(indices) == 2
     assert [s for s in result["sold"] if s not in indices] == ["BITCOIN", "WTI"]
+
+
+def test_short_bot_holds_one_sell_per_market(tmp_path):
+    result = run_short("short_one_per_market", tmp_path)
+    assert result["only_first"] and result["reopened"]
+
+
+def test_short_bot_remembers_an_open_sell_after_a_restart(tmp_path):
+    result = run_short("short_adopt", tmp_path)
+    assert result["held"] == [601]
+    assert result["closed"]
+
+
+def test_short_bot_does_not_start_when_positions_are_unreadable(tmp_path):
+    proc = start("short_unreadable", tmp_path)
+    assert proc.returncode == 1
+    assert "did not start trading" in proc.stdout
 
 
 def test_short_bot_does_not_sell_a_market_it_cannot_size(tmp_path):

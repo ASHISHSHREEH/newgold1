@@ -159,10 +159,7 @@ def _launch_bot(python: str) -> subprocess.Popen:
 def _launch_short(python: str) -> subprocess.Popen:
     """Start run_live_short.py (optional short bot), streaming its
     output tagged [short]. Own process group on Windows so CTRL_BREAK_EVENT gives
-    it a graceful stop (same as the long bot).
-
-    Unlike the long bot it does not pick up open trades: after a crash, a short that
-    was open is left to its stop and target in MT5."""
+    it a graceful stop (same as the long bot)."""
     kwargs = {}
     if _IS_WINDOWS:
         kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
