@@ -24,7 +24,7 @@ TRADE_SIZES: dict[str, str] = {
 
 # ── Risk ──────────────────────────────────────────────────────────────────────
 RISK_PCT = 0.02         # share of equity one trade may lose at its stop
-DAILY_LOSS_PCT = 0.06   # no new trades after losing this share of equity in a day
+DAILY_LOSS_PCT = 0.06   # the long bot opens nothing new after its own trades lost this share in a day
 # The stock indices move together, so they share one limit of 2 open trades.
 GROUPS = {f"{sym}.FXPRO": "indices" for sym in ("#USNDAQ100", "#USSPX500", "#Japan225")}
 
@@ -66,6 +66,7 @@ LONG_PARAMS = dict(
 SHORT_INSTRUMENT_ID = "BITCOIN.FXPRO"
 SHORT_BAR_SPEC = "1-HOUR-LAST-EXTERNAL"
 SHORT_RISK_PCT = 0.01   # share of equity one short may lose at its stop
+SHORT_DAILY_LOSS_PCT = 0.06  # the same daily limit for the short bot, counting only its own trades
 
 # Sizing is merged in at startup.
 SHORT_PARAMS = dict(
@@ -78,6 +79,7 @@ SHORT_PARAMS = dict(
     warmup_bars=200,
     max_per_instrument=2,
     max_total=2,
+    daily_loss_pct=SHORT_DAILY_LOSS_PCT,
     detectors=("S4",),
     donchian_period=20,
     sl_atr_mult=1.5,

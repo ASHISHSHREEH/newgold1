@@ -1,6 +1,7 @@
 """
 Order handling shared by the live strategies: refused closes are retried until the
-position is really closed, and position limits count orders that are still on their way.
+position is really closed, position limits count orders that are still on their way, and
+a bot that lost too much today opens nothing new.
 """
 
 from __future__ import annotations
@@ -9,6 +10,8 @@ from datetime import timedelta
 
 from nautilus_trader.model.events import OrderCanceled, OrderDenied, OrderRejected
 from nautilus_trader.model.identifiers import InstrumentId, PositionId
+
+from adapters.live_state import ACCOUNT_KEY, read_state
 
 try:
     import monitor_shared as _mon
@@ -21,7 +24,7 @@ class OrderSafetyMixin:
     """
     Put this before Strategy in the base classes.
 
-    The strategy's config needs close_retry_secs and close_retry_max_secs. The strategy
+    The strategy's config needs close_retry_secs, close_retry_max_secs and daily_loss_pct. The strategy
     adds a position to _pending_close when it decides to close it, and calls
     _forget_close when the position is closed.
     """
@@ -96,6 +99,15 @@ class OrderSafetyMixin:
         self._pending_close.discard(pid)
         self._close_refusals.pop(pid, None)
         self._cancel_close_retry(pid)
+
+    def _daily_loss_reached(self) -> bool:
+        """Whether this bot's own trades lost their share of the account today."""
+        if self.config.daily_loss_pct <= 0:
+            return False
+        account = read_state(self.cache, ACCOUNT_KEY)
+        if account is None:
+            return True  # the limit cannot be checked, so do not add risk
+        return account["day_pnl"] <= -self.config.daily_loss_pct * account["day_start"]
 
     def _exposure(self, iid: InstrumentId) -> int:
         """Open positions plus entry orders that have not filled or failed yet.

@@ -248,6 +248,42 @@ def scenario_short_stop_too_close(fake, _node):
     return {"refused": fake.refused_stops, "distance": p.sl - 1900.4}
 
 
+def lost_today(fake, magic, profit):
+    """A trade of the bot with this magic number, closed today from the dashboard (no magic)."""
+    fake.add_deal(magic, fake.DEAL_ENTRY_IN, 2300.0, 0.1, magic=magic)
+    fake.add_deal(magic, fake.DEAL_ENTRY_OUT, 2300.0, 0.1, profit=profit, type=1)
+    fake.balance += profit
+
+
+def scenario_own_loss(fake, _node):
+    time.sleep(2)
+    fake.closes["GOLD"].append(2600.0)
+    wait_for(lambda: fake.positions, 5)
+    return {"opened": len(fake.positions)}
+
+
+def scenario_short_own_loss(fake, _node):
+    time.sleep(2)
+    fake.closes["BITCOIN"].append(1900.0)
+    wait_for(lambda: fake.positions, 5)
+    return {"opened": len(fake.positions)}
+
+
+# Of the 100,000 at the start of the day, the bot lost 7% and the other one 1%, or the reverse.
+def setup_own_loss(fake):
+    lost_today(fake, 20001, -7_000.0)
+    lost_today(fake, 20002, -1_000.0)
+
+
+def setup_short_own_loss(fake):
+    lost_today(fake, 20002, -7_000.0)
+    lost_today(fake, 20001, -1_000.0)
+
+
+setup_other_loss, scenario_other_loss = setup_short_own_loss, scenario_own_loss
+setup_short_other_loss, scenario_short_other_loss = setup_own_loss, scenario_short_own_loss
+
+
 def setup_leave_open(_fake):
     import live_settings
     live_settings.LONG_PARAMS.update(manage_stop=False, close_on_stop=False)
@@ -494,6 +530,20 @@ def test_short_bot_widens_a_refused_stop(tmp_path):
     result = run_short("short_stop_too_close", tmp_path)
     assert result["refused"] >= 1
     assert result["distance"] >= 15.0
+
+
+def test_each_bot_stops_after_its_own_daily_loss_only(tmp_path):
+    def opened(name, runner):
+        folder = tmp_path / name
+        folder.mkdir()
+        result = runner(name, folder)
+        return (result[0] if isinstance(result, tuple) else result)["opened"]
+
+    assert opened("own_loss", run) == 0
+    assert "daily loss limit reached" in (tmp_path / "own_loss" / "log.txt").read_text(encoding="utf-8")
+    assert opened("other_loss", run) == 1
+    assert opened("short_own_loss", run_short) == 0
+    assert opened("short_other_loss", run_short) == 1
 
 
 def test_trades_can_stay_open_on_shutdown(tmp_path):
