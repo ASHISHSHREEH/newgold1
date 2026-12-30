@@ -173,6 +173,7 @@ class MT5ExecutionClient(LiveExecutionClient):
         self._known: dict[int, float] | None = None  # ticket → volume; None before first look
         self._reported_deals: set[int] = set()       # closing deals already turned into fills
         self._bot_levels: dict[int, tuple] = {}      # ticket → SL/TP this bot set last
+        self._opened_here: dict[int, bool] = {}      # ticket → opened with this magic number
         self._next_reconnect = 0.0
         self._next_account_check = 0.0
 
@@ -657,22 +658,38 @@ class MT5ExecutionClient(LiveExecutionClient):
             self._loop.call_soon_threadsafe(self._publish_position_states, states)
 
         if time.monotonic() >= self._next_account_check:
-            account = self._account_day()
+            account = self._account_day(own)
             if account is not None:
                 self._next_account_check = time.monotonic() + 10.0
                 self._loop.call_soon_threadsafe(write_state, self._cache, ACCOUNT_KEY, account)
 
-    def _account_day(self) -> dict | None:
-        """Equity, and the result since broker midnight including open trades."""
+    def _account_day(self, own: dict[int, Any]) -> dict | None:
+        """The account now and at broker midnight, and the result of this bot's trades
+        today including open ones. Other bots on the account do not count in it."""
         info = mt5.account_info()
         now = int(utc_to_broker(time.time()))
         deals = mt5.history_deals_get(now // 86400 * 86400, now + 86400)
         if info is None or deals is None:
             return None
         trades = [d for d in deals if d.type in (mt5.DEAL_TYPE_BUY, mt5.DEAL_TYPE_SELL)]
-        closed_today = sum(d.profit + d.swap + d.commission for d in trades)
-        start_balance = info.balance - closed_today
-        return {"equity": info.equity, "day_pnl": round(info.equity - start_balance, 2)}
+        own_closed = sum(_deal_result(d) for d in trades if self._is_own_trade(d.position_id))
+        own_open = sum(p.profit + p.swap for p in own.values())
+        return {
+            "equity": info.equity,
+            "day_start": round(info.balance - sum(_deal_result(d) for d in trades), 2),
+            "day_pnl": round(own_closed + own_open, 2),
+        }
+
+    def _is_own_trade(self, ticket: int) -> bool:
+        """Whether this bot opened the trade; yes while MT5 cannot tell, to stay careful.
+        A closing deal does not show it: one from the dashboard has no magic number."""
+        if ticket not in self._opened_here:
+            deals = mt5.history_deals_get(position=ticket)
+            opening = [d for d in deals or () if d.entry == mt5.DEAL_ENTRY_IN]
+            if not opening:
+                return True
+            self._opened_here[ticket] = opening[0].magic == self._config.magic
+        return self._opened_here[ticket]
 
     def _watch_positions(self) -> None:
         own = self._own_positions()
@@ -914,6 +931,10 @@ class MT5ExecutionClient(LiveExecutionClient):
     def _deferred_account_state(self, balances, ts) -> None:
         """Called on the event loop thread to publish updated account state."""
         self.generate_account_state(balances=balances, margins=[], reported=True, ts_event=ts)
+
+
+def _deal_result(deal: Any) -> float:
+    return deal.profit + deal.swap + deal.commission
 
 
 def _levels(sl: float | None, tp: float | None) -> tuple:
