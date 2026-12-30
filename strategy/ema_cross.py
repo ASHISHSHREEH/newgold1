@@ -522,15 +522,6 @@ class EMACross(OrderSafetyMixin, Strategy):
     # Order helpers
     # -------------------------------------------------------------------------
 
-    def _daily_loss_reached(self) -> bool:
-        if self.config.daily_loss_pct <= 0:
-            return False
-        account = read_state(self.cache, ACCOUNT_KEY)
-        if account is None:
-            return True  # the limit cannot be checked, so do not add risk
-        start_equity = account["equity"] - account["day_pnl"]
-        return account["day_pnl"] <= -self.config.daily_loss_pct * start_equity
-
     def _quantity_for(self, iid: InstrumentId, atr: float) -> Quantity | None:
         """Lots for a new trade, or None to skip it."""
         if self.config.risk_pct <= 0:

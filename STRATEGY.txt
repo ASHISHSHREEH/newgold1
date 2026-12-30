@@ -142,7 +142,9 @@ the limit, to prevent a burst of fills after multiple quick crosses.
 Risk limits (live_settings.py):
   RISK_PCT       = 0.02   lots are chosen so that the first stop loses at most 2% of
                           the account; a trade is skipped if the smallest lot risks more
-  DAILY_LOSS_PCT = 0.06   no new trades after the account lost 6% in one broker day
+  DAILY_LOSS_PCT = 0.06   no new trades after the long bot's own trades lost 6% of the
+                          account in one broker day. The short bot has the same limit for
+                          its own trades (SHORT_DAILY_LOSS_PCT); 0 switches one off
   GROUPS                  the three stock indices together may hold 2 trades
 
 

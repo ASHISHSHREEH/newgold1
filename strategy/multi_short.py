@@ -70,6 +70,7 @@ class MultiShortConfig(StrategyConfig, frozen=True):
     warmup_bars: int = 200
     max_per_instrument: int = 2
     max_total: int = 10
+    daily_loss_pct: float = 0.0  # no new trades after this bot lost this share today; 0 = off
 
     # Which detectors are active, evaluated in this order (first to fire wins the bar).
     detectors: tuple[str, ...] = ("S1", "S2", "S4")
@@ -471,6 +472,10 @@ class MultiShortEMA(OrderSafetyMixin, Strategy):
         total = sum(self._exposure(i) for i in self._instrument_ids)
         if total >= self.config.max_total:
             self._log.info(f"SKIP {iid}: total={total} >= max_total={self.config.max_total}")
+            return
+
+        if self._daily_loss_reached():
+            self._log.warning(f"SKIP {iid}: daily loss limit reached")
             return
 
         close = float(bar.close)

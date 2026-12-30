@@ -132,7 +132,8 @@ class _BrokerMixin:
         if day != self._day:
             self._day, self._day_start_equity = day, equity
         write_state(self.cache, ACCOUNT_KEY,
-                    {"equity": equity, "day_pnl": equity - self._day_start_equity})
+                    {"equity": equity, "day_start": self._day_start_equity,
+                     "day_pnl": equity - self._day_start_equity})
         super().on_bar(bar)
         for pos in self.cache.positions_open(
             instrument_id=bar.bar_type.instrument_id, strategy_id=self.id
