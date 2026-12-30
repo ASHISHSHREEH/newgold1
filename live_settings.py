@@ -78,8 +78,8 @@ SHORT_PARAMS = dict(
     slow_ema_period=50,
     atr_period=14,
     warmup_bars=200,
-    max_per_instrument=2,
-    max_total=6,           # at 1% each, all stops together lose about the daily limit
+    max_per_instrument=1,  # no new sell in a market until its last one is closed
+    max_total=5,           # three markets and two of the indices
     groups=GROUPS,
     max_per_group=2,
     daily_loss_pct=SHORT_DAILY_LOSS_PCT,
@@ -94,6 +94,8 @@ SHORT_PARAMS = dict(
     # Regime filter OFF (the simple one hurt in testing).
     regime_slope_bars=0,
     regime_require_below_slow=False,
+    # Sells found in MT5 at startup belong to this strategy.
+    external_order_claims=[f"{sym}.FXPRO" for sym in SYMBOLS],
     # On shutdown, re-send refused closes once a second for up to 8 s.
     manage_stop=True,
     market_exit_interval_ms=1000,

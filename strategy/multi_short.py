@@ -45,6 +45,7 @@ from nautilus_trader.model.objects import Quantity
 from nautilus_trader.trading.config import StrategyConfig
 from nautilus_trader.trading.strategy import Strategy
 
+from adapters.live_state import position_key, read_state
 from strategy.order_safety import OrderSafetyMixin
 from strategy.risk_sizing import SymbolSizing, lot_for_risk
 
@@ -250,6 +251,26 @@ class MultiShortEMA(OrderSafetyMixin, Strategy):
         self._pos_mfe.pop(pid, None)
         self._pos_mae.pop(pid, None)
 
+    def _adopt_positions(self, iid: InstrumentId) -> None:
+        """Manage trades again that were already open in MT5 at startup."""
+        for pos in self.cache.positions_open(instrument_id=iid, strategy_id=self.id):
+            pid = pos.id
+            if pid in self._pos_sl or pid in self._pending_close:
+                continue
+            entry = pos.avg_px_open
+            state = read_state(self.cache, position_key(pid)) or {}
+            sl, tp = state.get("sl"), state.get("tp")
+            risk = sl - entry if sl and sl > entry else self.config.sl_atr_mult * self._atrs[iid].value
+            self._pos_entry[pid] = entry
+            self._pos_risk[pid] = risk
+            self._pos_sl[pid] = sl or (entry + risk if risk > 0 else _SL_DISABLED)
+            self._pos_tp[pid] = tp or _TP_DISABLED
+            self._pos_mfe[pid] = self._pos_mae[pid] = 0.0  # counted from the restart on
+            self._log.info(
+                f"ADOPTED SHORT {pid}  entry={entry:.2f}  sl={self._pos_sl[pid]:.2f}"
+                f"  tp={self._pos_tp[pid]:.2f}"
+            )
+
     # -------------------------------------------------------------------------
     # Warmup callback
     # -------------------------------------------------------------------------
@@ -270,6 +291,7 @@ class MultiShortEMA(OrderSafetyMixin, Strategy):
         if fast.initialized and slow.initialized:
             self._fast_prev[iid] = fast.value
             self._slow_prev[iid] = slow.value
+        self._adopt_positions(iid)
         self._warmup_done[iid] = True
         self._log.info(
             f"Warmup done {iid} -- fast={fast.value:.2f}"
