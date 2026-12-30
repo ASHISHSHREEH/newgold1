@@ -70,6 +70,9 @@ class MultiShortConfig(StrategyConfig, frozen=True):
     warmup_bars: int = 200
     max_per_instrument: int = 2
     max_total: int = 10
+    # Instrument → group name; each group shares max_per_group open positions.
+    groups: dict[str, str] = {}
+    max_per_group: int = 2
     daily_loss_pct: float = 0.0  # no new trades after this bot lost this share today; 0 = off
 
     # Which detectors are active, evaluated in this order (first to fire wins the bar).
@@ -451,6 +454,9 @@ class MultiShortEMA(OrderSafetyMixin, Strategy):
         instrument = self.cache.instrument(iid)
         size_prec = instrument.size_precision if instrument else 2
         spec = self._sizing.get(iid)
+        if self.config.use_risk_sizing and spec is None:
+            self._log.error(f"SKIP {iid}: cannot size the trade (symbol data missing)")
+            return None
         if spec is not None and self.config.risk_jpy_per_trade > 0 and atr > 0:
             sl_distance = self.config.sl_atr_mult * atr
             lots = lot_for_risk(self.config.risk_jpy_per_trade, sl_distance, spec)
@@ -472,6 +478,9 @@ class MultiShortEMA(OrderSafetyMixin, Strategy):
         total = sum(self._exposure(i) for i in self._instrument_ids)
         if total >= self.config.max_total:
             self._log.info(f"SKIP {iid}: total={total} >= max_total={self.config.max_total}")
+            return
+
+        if self._group_full(iid):
             return
 
         if self._daily_loss_reached():

@@ -24,7 +24,8 @@ class OrderSafetyMixin:
     """
     Put this before Strategy in the base classes.
 
-    The strategy's config needs close_retry_secs, close_retry_max_secs and daily_loss_pct. The strategy
+    The strategy's config needs close_retry_secs, close_retry_max_secs, daily_loss_pct,
+    groups and max_per_group, and the strategy needs _instrument_ids. The strategy
     adds a position to _pending_close when it decides to close it, and calls
     _forget_close when the position is closed.
     """
@@ -108,6 +109,21 @@ class OrderSafetyMixin:
         if account is None:
             return True  # the limit cannot be checked, so do not add risk
         return account["day_pnl"] <= -self.config.daily_loss_pct * account["day_start"]
+
+    def _group_full(self, iid: InstrumentId) -> bool:
+        """Whether the markets that move together with this one hold their shared limit."""
+        group = self.config.groups.get(str(iid))
+        if group is None:
+            return False
+        in_group = sum(
+            self._exposure(i)
+            for i in self._instrument_ids
+            if self.config.groups.get(str(i)) == group
+        )
+        if in_group < self.config.max_per_group:
+            return False
+        self.log.info(f"SKIP {iid}: {in_group} open in group '{group}'")
+        return True
 
     def _exposure(self, iid: InstrumentId) -> int:
         """Open positions plus entry orders that have not filled or failed yet.

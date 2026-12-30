@@ -3,13 +3,13 @@ Watchdog for run_live.py + dashboard.py.
 
 Start everything with a single command:
     .venv\\Scripts\\python watchdog.py            # dashboard + long bot
-    .venv\\Scripts\\python watchdog.py --short     # also manage the S4 short bot
+    .venv\\Scripts\\python watchdog.py --short     # also run the short bot
 
 The watchdog:
 - Launches dashboard.py once (stays up for the whole session).
 - Launches run_live.py (the trading bot), streaming its stdout here.
-- With --short, also launches run_live_short.py (S4-on-crypto); crash-relaunched
-  like the long bot. OFF by default (shorts are a bear-regime bet).
+- With --short, also launches run_live_short.py (sells all six markets);
+  crash-relaunched like the long bot. OFF by default: it loses in the backtest.
 - Checks data/restart_request.flag every 5 s.
   If found: deletes it, gracefully terminates the bot, waits 5 s, relaunches.
 - If the bot crashes on its own: relaunches after 10 s.
@@ -157,7 +157,7 @@ def _launch_bot(python: str) -> subprocess.Popen:
 
 
 def _launch_short(python: str) -> subprocess.Popen:
-    """Start run_live_short.py (optional S4-on-crypto short bot), streaming its
+    """Start run_live_short.py (optional short bot), streaming its
     output tagged [short]. Own process group on Windows so CTRL_BREAK_EVENT gives
     it a graceful stop (same as the long bot).
 

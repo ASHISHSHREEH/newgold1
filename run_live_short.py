@@ -1,36 +1,29 @@
 """
-Live trading node - SHORT S4-on-crypto (BITCOIN) via FxPro MT5.
+Live trading node - SHORT S4 on the markets of live_settings.SYMBOLS via FxPro MT5.
 
-This is the one short config the backtests supported: S4 (Donchian lower-band
-breakdown) on BITCOIN, H1, with the validated pure 1:2 bracket exit (no
-breakeven, no trail, no regime-flip exit). See docs/short_findings.md.
+S4 (Donchian lower-band breakdown) on H1 bars, with a pure 1:2 bracket exit (no
+breakeven, no trail, no regime-flip exit). It loses in the clean backtest on every
+market (docs/short_findings.md, section 9): run it on demo only, to collect trades.
 
-Position sizing: JPY risk-based (strategy/risk_sizing.py). At startup this probes
-MT5 once (read-only) for BITCOIN's "JPY per 1.0 price move per 1.0 lot" constant
-and the account equity, then sizes each trade to risk RISK_PCT of equity over the
-1.5*ATR stop distance, floored to the lot step. If the probe fails (terminal
-down / market closed) it falls back to a fixed 0.01 lot. If a single min-lot
-trade would risk more than the budget, the strategy SKIPS it (risk protection).
+Position sizing: at startup this reads the account equity and each market's yen per
+price move from MT5, then sizes each trade to lose SHORT_RISK_PCT of the equity at its
+1.5*ATR stop. A trade is SKIPPED, with a line in the log, if the smallest lot would lose
+more, and a market that MT5 gives no data for is not traded this session.
 
-SEPARATE from run_live.py (the live long-only system). Designed so it CAN run
-alongside the long bot on the same demo account/terminal:
+SEPARATE from run_live.py (the live long-only system), and made to run alongside it on
+the same demo account and terminal (watchdog.py --short starts both):
   - distinct trader_id ("SHORT-001") so internal state / client order ids don't
     collide with the long node ("TRADER-001");
-  - HEDGING OMS, so a BITCOIN short coexists with any long on the same symbol;
+  - HEDGING OMS, so a short coexists with any long on the same symbol;
   - its own magic number (20002), so neither bot touches the other's trades;
   - reconciliation=False (the long node picks open trades up again, this one does
     not) -> START FLAT. A short left open by a crash is no longer managed here, but
     the stop and target MT5 holds for it still work;
   - NO MonitorActor attached, so it does NOT write to data/trading_mt5.db or
-    data/live_state.json (the long system's dashboard is untouched).
-
-Scope / caveats (see docs/short_findings.md):
-  - The S4-on-crypto edge is BEAR-REGIME-DEPENDENT. In a rising BTC market this
-    loses money. Only run it when you want short exposure to a BTC downtrend.
-  - Not added to watchdog.py. Launch/stop it manually for now.
+    data/live_state.json. The dashboard reads its trades from MT5 instead.
 
 Prerequisites: MT5 terminal open + logged into FxPro demo, Algo Trading enabled,
-.venv active, account FLAT on BITCOIN shorts.
+.venv active, no shorts of this bot open.
 
 Run:
     .venv\\Scripts\\python run_live_short.py
@@ -58,7 +51,7 @@ from adapters.mt5.exec_config import MT5ExecClientConfig
 from adapters.mt5.factories import MT5DataClientFactory, MT5ExecClientFactory
 from adapters.mt5.instrument import PRICE_PRECISIONS, SIZE_PRECISIONS, build_all_instruments
 import single_instance
-from live_settings import SHORT_INSTRUMENT_ID, SHORT_PARAMS, SHORT_RISK_PCT
+from live_settings import SHORT_PARAMS, SHORT_RISK_PCT, SYMBOLS
 from strategy.risk_sizing import probe_symbol_sizing
 
 # -- Credentials (same .env as run_live.py) ------------------------------------
@@ -76,14 +69,7 @@ _MT5_PASSWORD = os.environ.get("MT5_PASSWORD") or None
 _MT5_SERVER   = os.environ.get("MT5_SERVER") or None
 _MT5_TERMINAL = os.environ.get("MT5_TERMINAL_PATH") or None
 
-# -- Settings (the rest is in live_settings.py) ---------------------------------
-SYMBOLS = ("BITCOIN",)
-INSTRUMENT_ID = SHORT_INSTRUMENT_ID
-
-# Fallback fixed lot if the sizing probe fails.
-FIXED_TRADE_SIZES: dict[str, str] = {INSTRUMENT_ID: "0.01"}
-
-# -- Client configs (manage BITCOIN only) ---------------------------------------
+# -- Client configs --------------------------------------------------------------
 _MT5_COMMON = dict(
     terminal_path=_MT5_TERMINAL,
     login=_MT5_LOGIN,
@@ -112,37 +98,41 @@ def _mt5_kwargs() -> dict:
 
 def resolve_sizing() -> dict:
     """
-    Probe MT5 once (read-only) for BITCOIN's JPY/price/lot constant + volume
-    bounds and the account equity, and return JPY-risk-sizing strategy kwargs.
-    Falls back to fixed lots ({}-> trade_sizes) if the probe fails.
+    Read the equity and each market's lot limits and yen per price move from MT5, and
+    return the strategy's sizing settings. Exits if MT5 cannot be read: without sizes the
+    risk of a trade is unknown (the watchdog starts the bot again).
 
     Opens and closes its own short-lived MT5 connection; runs BEFORE the node's
     exec worker connects, so there is no cross-thread mt5 use. Does not affect the
     separate long-bot process (mt5.shutdown only closes this process's handle).
     """
     if not mt5.initialize(**_mt5_kwargs()):
-        print(f"[sizing] mt5.initialize failed: {mt5.last_error()} -> FIXED 0.01 lot")
-        return dict(trade_sizes=dict(FIXED_TRADE_SIZES))
+        raise SystemExit(f"Cannot connect to MT5: {mt5.last_error()}")
     try:
         acct = mt5.account_info()
-        spec = probe_symbol_sizing("BITCOIN")
-        if acct is None or spec is None:
-            print("[sizing] probe returned nothing -> FIXED 0.01 lot")
-            return dict(trade_sizes=dict(FIXED_TRADE_SIZES))
+        if acct is None:
+            raise SystemExit(f"Cannot read the account from MT5: {mt5.last_error()}")
         risk_jpy = float(acct.equity) * SHORT_RISK_PCT
         print(f"[sizing] equity={acct.equity:.0f} {acct.currency}  "
               f"risk/trade={risk_jpy:.0f} JPY ({SHORT_RISK_PCT:.1%})")
-        print(f"[sizing] BITCOIN jpy/price/lot={spec.jpy_per_price_per_lot:.1f}  "
-              f"vol[min/step/max]={spec.volume_min}/{spec.volume_step}/{spec.volume_max}")
+        specs = {}
+        for sym in SYMBOLS:
+            spec = probe_symbol_sizing(sym)
+            if spec is None:
+                print(f"[sizing] no data for {sym}: it will not be sold this session")
+                continue
+            specs[f"{sym}.FXPRO"] = spec
+            # The widest stop that the smallest lot can afford.
+            stop = risk_jpy / (spec.volume_min * spec.jpy_per_price_per_lot)
+            print(f"[sizing] {sym}: sells if the stop is at most {stop:.2f} away "
+                  f"(smallest lot {spec.volume_min})")
         return dict(
             use_risk_sizing=True,
             risk_jpy_per_trade=risk_jpy,
-            jpy_per_price_per_lot={INSTRUMENT_ID: spec.jpy_per_price_per_lot},
-            volume_min={INSTRUMENT_ID: spec.volume_min},
-            volume_step={INSTRUMENT_ID: spec.volume_step},
-            volume_max={INSTRUMENT_ID: spec.volume_max},
-            # keep a fixed fallback too, in case a per-signal spec is missing
-            trade_sizes=dict(FIXED_TRADE_SIZES),
+            jpy_per_price_per_lot={k: v.jpy_per_price_per_lot for k, v in specs.items()},
+            volume_min={k: v.volume_min for k, v in specs.items()},
+            volume_step={k: v.volume_step for k, v in specs.items()},
+            volume_max={k: v.volume_max for k, v in specs.items()},
         )
     finally:
         mt5.shutdown()
@@ -193,8 +183,6 @@ def main() -> None:
 
     sizing = resolve_sizing()
     if probe_only:
-        mode = "RISK-SIZED" if sizing.get("use_risk_sizing") else "FIXED 0.01 lot"
-        print(f"[probe] sizing mode: {mode}")
         return
 
     single_instance.claim(EXEC_CONFIG.magic)
